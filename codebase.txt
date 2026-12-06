@@ -1,0 +1,4879 @@
+
+===== E:\votee\src\app\api\auth\[...nextauth]\route.ts =====
+
+
+===== E:\votee\src\app\api\characters\route.ts =====
+
+import { NextResponse } from "next/server";
+import { getServerSession } from "next-auth";
+import { authOptions } from "@/lib/auth";
+import { connectDB } from "@/lib/mongodb";
+import CharacterModel from "@/models/Character";
+import {
+  ensureStarterCharactersSeeded,
+  serializeCharacter,
+} from "@/lib/seed-characters";
+
+export async function GET() {
+  try {
+    await connectDB();
+    await ensureStarterCharactersSeeded();
+
+    const session = await getServerSession(authOptions);
+
+    const filter = session?.user?.id
+      ? { $or: [{ isPublic: true }, { creatorId: session.user.id }] }
+      : { isPublic: true };
+
+    const docs = await CharacterModel.find(filter)
+      .sort({ isCustom: -1, createdAt: -1 })
+      .lean();
+
+    return NextResponse.json({
+      characters: docs.map((d) => serializeCharacter(d)),
+    });
+  } catch (error) {
+    console.error("[GET /api/characters]", error);
+    return NextResponse.json(
+      { error: "Failed to load characters from database." },
+      { status: 500 }
+    );
+  }
+}
+
+export async function POST(req: Request) {
+  try {
+    const session = await getServerSession(authOptions);
+    if (!session?.user?.id) {
+      return NextResponse.json(
+        { error: "Please sign in with Google to create a character." },
+        { status: 401 }
+      );
+    }
+
+    const body = await req.json();
+    const {
+      name,
+      tagline,
+      category,
+      avatarInitials,
+      avatarBg,
+      avatarText,
+      tags,
+      greeting,
+      scenario,
+      systemPrompt,
+      suggestedReplies,
+      isPublic = false,
+    } = body;
+
+    if (!name?.trim() || !greeting?.trim()) {
+      return NextResponse.json(
+        { error: "Character name and opening greeting are required." },
+        { status: 400 }
+      );
+    }
+
+    await connectDB();
+
+    const created = await CharacterModel.create({
+      name: name.trim(),
+      tagline: tagline?.trim() || "Custom AI roleplay character.",
+      category: category || "Fantasy",
+      avatarInitials: avatarInitials || name.trim().slice(0, 2).toUpperCase(),
+      avatarBg: avatarBg || "bg-[#e8f0fe]",
+      avatarText: avatarText || "text-[#1967d2]",
+      tags: Array.isArray(tags) && tags.length > 0 ? tags : ["Roleplay"],
+      chatsCount: 0,
+      greeting: greeting.trim(),
+      scenario:
+        scenario?.trim() || "An open-ended interactive roleplay scenario.",
+      systemPrompt:
+        systemPrompt?.trim() ||
+        `You are ${name.trim()}. Stay completely in character, use *italics* for actions, and respond naturally.`,
+      suggestedReplies: Array.isArray(suggestedReplies)
+        ? suggestedReplies
+        : [],
+      isCustom: true,
+      isPublic: Boolean(isPublic),
+      creatorId: session.user.id,
+    });
+
+    return NextResponse.json(
+      { character: serializeCharacter(created.toObject()) },
+      { status: 201 }
+    );
+  } catch (error) {
+    console.error("[POST /api/characters]", error);
+    return NextResponse.json(
+      { error: "Failed to create character." },
+      { status: 500 }
+    );
+  }
+}
+
+
+===== E:\votee\src\app\api\chat\memory\route.ts =====
+
+import { NextResponse } from "next/server";
+import { getServerSession } from "next-auth";
+import mongoose from "mongoose";
+import { Client } from "@gradio/client";
+import { authOptions } from "@/lib/auth";
+import { connectDB } from "@/lib/mongodb";
+import CharacterModel from "@/models/Character";
+import ChatSessionModel from "@/models/ChatSession";
+import { serializeCharacter } from "@/lib/seed-characters";
+import {
+  buildMemorySummaryPrompt,
+  cleanMemorySummaryOutput,
+  combineMemoryNotes,
+  getMessagesToSummarize,
+  splitMemoryNotes,
+} from "@/lib/memory-engine";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+export async function POST(req: Request) {
+  try {
+    const session = await getServerSession(authOptions);
+    if (!session?.user?.id) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    const { sessionId, force = false } = await req.json();
+
+    if (!sessionId || !mongoose.Types.ObjectId.isValid(sessionId)) {
+      return NextResponse.json(
+        { error: "Valid sessionId is required." },
+        { status: 400 }
+      );
+    }
+
+    const spaceUrl = process.env.HF_SPACE_ID?.trim().replace(/\/+$/, "");
+    const hfToken = process.env.HF_TOKEN?.trim();
+
+    if (!spaceUrl) {
+      return NextResponse.json(
+        { error: "HF_SPACE_ID is not configured." },
+        { status: 500 }
+      );
+    }
+
+    await connectDB();
+
+    const chatDoc = await ChatSessionModel.findOne({
+      _id: sessionId,
+      userId: session.user.id,
+    });
+
+    if (!chatDoc) {
+      return NextResponse.json(
+        { error: "Chat session not found." },
+        { status: 404 }
+      );
+    }
+
+    if (!force && chatDoc.autoMemoryEnabled === false) {
+      return NextResponse.json({
+        updated: false,
+        reason: "Auto-memory is disabled for this session.",
+        memoryNotes: chatDoc.memoryNotes,
+        lastSummarizedCount: chatDoc.lastSummarizedCount ?? 0,
+      });
+    }
+
+    const slice = getMessagesToSummarize(
+      chatDoc.messages,
+      chatDoc.lastSummarizedCount ?? 0,
+      Boolean(force)
+    );
+
+    if (!slice) {
+      return NextResponse.json({
+        updated: false,
+        reason: "Not enough unsummarized older messages yet.",
+        memoryNotes: chatDoc.memoryNotes,
+        lastSummarizedCount: chatDoc.lastSummarizedCount ?? 0,
+      });
+    }
+
+    const charDoc = await CharacterModel.findById(chatDoc.characterId).lean();
+    if (!charDoc) {
+      return NextResponse.json(
+        { error: "Character not found." },
+        { status: 404 }
+      );
+    }
+
+    const character = serializeCharacter(
+      charDoc as unknown as Record<string, unknown>
+    );
+
+    const summaryPrompt = buildMemorySummaryPrompt(
+      character,
+      chatDoc.memoryNotes || "",
+      slice.messagesToSummarize,
+      chatDoc.userPersona
+    );
+
+    const isExternalUrl =
+      spaceUrl.startsWith("http://") || spaceUrl.startsWith("https://");
+    const isHuggingFaceSpace = !isExternalUrl || spaceUrl.includes(".hf.space");
+
+    const client = await Client.connect(spaceUrl, {
+      ...(isHuggingFaceSpace && hfToken
+        ? { token: hfToken as `hf_${string}` }
+        : {}),
+      events: ["data", "status"],
+    });
+
+    const job = client.submit("/roleplay_stream", {
+      messages_json: JSON.stringify(summaryPrompt),
+      character_name: "MemoryTracker",
+      user_name: "Transcript",
+      temperature: 0.25,
+      top_p: 0.9,
+      max_new_tokens: 220,
+    });
+
+    let rawSummary = "";
+    for await (const event of job) {
+      if (event.type === "data") {
+        rawSummary = String((event.data as unknown[])?.[0] ?? "");
+      } else if (event.type === "status" && event.stage === "error") {
+        break;
+      }
+    }
+
+    const cleanedAutoMemory = cleanMemorySummaryOutput(rawSummary);
+    if (!cleanedAutoMemory) {
+      return NextResponse.json({
+        updated: false,
+        reason: "Summary pass returned empty or unusable output.",
+        memoryNotes: chatDoc.memoryNotes,
+        lastSummarizedCount: chatDoc.lastSummarizedCount ?? 0,
+      });
+    }
+
+    // Re-fetch latest doc in case the user edited manual notes while summarizing
+    const freshDoc = await ChatSessionModel.findOne({
+      _id: sessionId,
+      userId: session.user.id,
+    });
+
+    if (!freshDoc) {
+      return NextResponse.json({ updated: false });
+    }
+
+    const { manualNotes } = splitMemoryNotes(freshDoc.memoryNotes || "");
+    const updatedMemoryNotes = combineMemoryNotes(
+      manualNotes,
+      cleanedAutoMemory
+    );
+
+    freshDoc.memoryNotes = updatedMemoryNotes;
+    freshDoc.lastSummarizedCount = slice.endIdx;
+    await freshDoc.save();
+
+    return NextResponse.json({
+      updated: true,
+      memoryNotes: updatedMemoryNotes,
+      lastSummarizedCount: slice.endIdx,
+      summarizedMessages: slice.messagesToSummarize.length,
+    });
+  } catch (error) {
+    console.error("[POST /api/chat/memory]", error);
+    return NextResponse.json(
+      {
+        error:
+          error instanceof Error
+            ? error.message
+            : "Background memory summarization failed.",
+      },
+      { status: 500 }
+    );
+  }
+}
+
+
+===== E:\votee\src\app\api\chat\route.ts =====
+
+import { NextResponse } from "next/server";
+import { getServerSession } from "next-auth";
+import mongoose from "mongoose";
+import { Client } from "@gradio/client";
+import { authOptions } from "@/lib/auth";
+import { connectDB } from "@/lib/mongodb";
+import CharacterModel from "@/models/Character";
+import ChatSessionModel from "@/models/ChatSession";
+import { serializeCharacter } from "@/lib/seed-characters";
+import {
+  buildMessageHistory,
+  buildRoleplaySystemPrompt,
+} from "@/lib/roleplay-engine";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+function formatNow() {
+  return new Date().toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+export async function POST(req: Request) {
+  try {
+    const session = await getServerSession(authOptions);
+    if (!session?.user?.id) {
+      return NextResponse.json(
+        { error: "Please sign in with Google to chat." },
+        { status: 401 }
+      );
+    }
+
+    const {
+      sessionId,
+      message,
+      userMessageId,
+      assistantMessageId,
+      regenerate = false,
+      continueTurn = false,
+    } = await req.json();
+
+    if (!sessionId || !mongoose.Types.ObjectId.isValid(sessionId)) {
+      return NextResponse.json(
+        { error: "Valid sessionId is required." },
+        { status: 400 }
+      );
+    }
+
+    const spaceId = process.env.HF_SPACE_ID?.trim();
+    const hfToken = process.env.HF_TOKEN?.trim();
+
+    if (!spaceId) {
+      return NextResponse.json(
+        { error: "HF_SPACE_ID is not set in .env.local." },
+        { status: 500 }
+      );
+    }
+
+    await connectDB();
+
+    const chatDoc = await ChatSessionModel.findOne({
+      _id: sessionId,
+      userId: session.user.id,
+    });
+
+    if (!chatDoc) {
+      return NextResponse.json(
+        { error: "Chat session not found." },
+        { status: 404 }
+      );
+    }
+
+    const charDoc = await CharacterModel.findById(chatDoc.characterId).lean();
+    if (!charDoc) {
+      return NextResponse.json(
+        { error: "Character not found." },
+        { status: 404 }
+      );
+    }
+
+    let promptMessages = chatDoc.messages;
+
+    if (regenerate) {
+      if (
+        chatDoc.messages.length > 1 &&
+        chatDoc.messages[chatDoc.messages.length - 1].role === "assistant"
+      ) {
+        promptMessages = chatDoc.messages.slice(0, -1);
+      }
+    } else if (continueTurn) {
+      // Keep full history as-is; buildMessageHistory will inject the cut-off/continue directive
+      promptMessages = chatDoc.messages;
+    } else {
+      const userContent = String(message ?? "").trim();
+      if (!userContent) {
+        return NextResponse.json(
+          { error: "Message content cannot be empty." },
+          { status: 400 }
+        );
+      }
+
+      chatDoc.messages.push({
+        id: String(userMessageId || `msg-${Date.now()}`),
+        role: "user",
+        content: userContent,
+        timestamp: formatNow(),
+      });
+      await chatDoc.save();
+      promptMessages = chatDoc.messages;
+    }
+
+    const character = serializeCharacter(
+      charDoc as unknown as Record<string, unknown>
+    );
+
+    const userName = chatDoc.userPersona?.name?.trim() || "Traveler";
+
+    const systemPrompt = buildRoleplaySystemPrompt({
+      character,
+      memoryNotes: chatDoc.memoryNotes,
+      userPersona: chatDoc.userPersona,
+    });
+
+    const formattedMessages = buildMessageHistory(
+      character,
+      promptMessages,
+      systemPrompt,
+      userName
+    );
+
+    const client = await Client.connect(spaceId, {
+      ...(hfToken ? { token: hfToken as `hf_${string}` } : {}),
+      events: ["data", "status"],
+    });
+
+    const job = client.submit("/roleplay_stream", {
+      messages_json: JSON.stringify(formattedMessages),
+      character_name: character.name,
+      user_name: userName,
+      temperature: 0.85,
+      top_p: 0.92,
+      max_new_tokens: 380,
+    });
+
+    const encoder = new TextEncoder();
+
+    const stream = new ReadableStream({
+      async start(controller) {
+        let fullReply = "";
+        let emittedLength = 0;
+
+        try {
+          for await (const event of job) {
+            if (event.type === "data") {
+              const latest = String((event.data as unknown[])?.[0] ?? "");
+              if (latest.length > emittedLength) {
+                const delta = latest.slice(emittedLength);
+                emittedLength = latest.length;
+                fullReply = latest;
+                controller.enqueue(encoder.encode(delta));
+              }
+            } else if (event.type === "status" && event.stage === "error") {
+              const errMsg =
+                event.message ||
+                "ZeroGPU Space returned an error (check quota or Space logs).";
+              if (emittedLength === 0) {
+                controller.enqueue(encoder.encode(`*System Notice:* ${errMsg}`));
+              }
+              break;
+            }
+          }
+
+          const finalContent = fullReply.trim();
+          if (finalContent) {
+            const freshDoc = await ChatSessionModel.findOne({
+              _id: chatDoc._id,
+              userId: session.user.id,
+            });
+
+            if (freshDoc) {
+              if (
+                regenerate &&
+                freshDoc.messages.length > 0 &&
+                freshDoc.messages[freshDoc.messages.length - 1].role ===
+                  "assistant"
+              ) {
+                const lastMsg = freshDoc.messages[freshDoc.messages.length - 1];
+                const existingSwipes =
+                  lastMsg.swipes && lastMsg.swipes.length > 0
+                    ? [...lastMsg.swipes]
+                    : [lastMsg.content];
+                existingSwipes.push(finalContent);
+                lastMsg.swipes = existingSwipes;
+                lastMsg.activeSwipeIndex = existingSwipes.length - 1;
+                lastMsg.content = finalContent;
+                lastMsg.timestamp = formatNow();
+                freshDoc.markModified("messages");
+              } else {
+                freshDoc.messages.push({
+                  id: String(assistantMessageId || `msg-${Date.now() + 1}`),
+                  role: "assistant",
+                  content: finalContent,
+                  timestamp: formatNow(),
+                  swipes: [finalContent],
+                  activeSwipeIndex: 0,
+                });
+              }
+
+              await freshDoc.save();
+            }
+          }
+        } catch (err) {
+          const msg =
+            err instanceof Error ? err.message : "Stream interrupted.";
+          if (emittedLength === 0) {
+            controller.enqueue(encoder.encode(`*System Notice:* ${msg}`));
+          }
+        } finally {
+          controller.close();
+        }
+      },
+      cancel() {
+        job.cancel();
+      },
+    });
+
+    return new Response(stream, {
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+      },
+    });
+  } catch (error) {
+    console.error("[POST /api/chat]", error);
+    const message =
+      error instanceof Error ? error.message : "Failed to generate reply.";
+    return NextResponse.json({ error: message }, { status: 500 });
+  }
+}
+
+
+===== E:\votee\src\app\api\scene-image\route.ts =====
+
+import { NextResponse } from "next/server";
+import { getServerSession } from "next-auth";
+import mongoose from "mongoose";
+import { Client } from "@gradio/client";
+import { authOptions } from "@/lib/auth";
+import { connectDB } from "@/lib/mongodb";
+import CharacterModel from "@/models/Character";
+import ChatSessionModel from "@/models/ChatSession";
+import { serializeCharacter } from "@/lib/seed-characters";
+import {
+  buildFallbackScenePrompt,
+  buildVisualPromptTranslatorMessages,
+  finalizeVisualPrompt,
+  getDefaultStyleForCategory,
+  UNFILTERED_NEGATIVE_PROMPT,
+} from "@/lib/scene-prompt";
+import { Character, Message } from "@/types/roleplay";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+function extractGradioImageUrl(rawOutput: unknown): string | null {
+  if (!rawOutput) return null;
+  if (typeof rawOutput === "string") return rawOutput;
+  if (typeof rawOutput === "object") {
+    const obj = rawOutput as { url?: string; path?: string };
+    if (obj.url) return obj.url;
+  }
+  return null;
+}
+
+/**
+ * Calls your existing chat LLM Space to convert the roleplay beat into a
+ * blunt, literal visual prompt. Falls back immediately on error or refusal.
+ */
+async function generateBluntVisualPrompt(
+  character: Character,
+  targetMessage: Message,
+  recentMessages: Message[],
+  userPersona?: { name: string; details: string }
+): Promise<string> {
+  const fallback = buildFallbackScenePrompt(
+    character,
+    targetMessage,
+    recentMessages
+  );
+
+  const chatSpaceId = process.env.HF_SPACE_ID?.trim();
+  const hfToken = process.env.HF_TOKEN?.trim();
+  if (!chatSpaceId) return fallback;
+
+  try {
+    const translatorMessages = buildVisualPromptTranslatorMessages(
+      character,
+      targetMessage,
+      recentMessages,
+      userPersona
+    );
+
+    const llmClient = await Client.connect(chatSpaceId, {
+      ...(hfToken ? { token: hfToken as `hf_${string}` } : {}),
+      events: ["data", "status"],
+    });
+
+    const job = llmClient.submit("/roleplay_stream", {
+      messages_json: JSON.stringify(translatorMessages),
+      character_name: "VisualPrompt",
+      user_name: "Transcript",
+      temperature: 0.35,
+      top_p: 0.9,
+      max_new_tokens: 160,
+    });
+
+    let rawOutput = "";
+    for await (const event of job) {
+      if (event.type === "data") {
+        rawOutput = String((event.data as unknown[])?.[0] ?? "");
+      } else if (event.type === "status" && event.stage === "error") {
+        break;
+      }
+    }
+
+    return finalizeVisualPrompt(rawOutput, fallback);
+  } catch (err) {
+    console.warn(
+      "[scene-image] LLM visual translator failed, using direct raw fallback:",
+      err
+    );
+    return fallback;
+  }
+}
+
+export async function POST(req: Request) {
+  try {
+    const session = await getServerSession(authOptions);
+    if (!session?.user?.id) {
+      return NextResponse.json(
+        { error: "Please sign in with Google to generate scene images." },
+        { status: 401 }
+      );
+    }
+
+    const { sessionId, messageId, style, aspectRatio, customPrompt } =
+      await req.json();
+
+    if (
+      !sessionId ||
+      !mongoose.Types.ObjectId.isValid(sessionId) ||
+      !messageId
+    ) {
+      return NextResponse.json(
+        { error: "Valid sessionId and messageId are required." },
+        { status: 400 }
+      );
+    }
+
+    const imageSpaceId = process.env.HF_IMAGE_SPACE_ID?.trim();
+    const hfToken = (
+      process.env.HF_IMAGE_TOKEN || process.env.HF_TOKEN
+    )?.trim();
+
+    if (!imageSpaceId) {
+      return NextResponse.json(
+        {
+          error:
+            'HF_IMAGE_SPACE_ID is not set in .env.local (e.g. "your-username/solaire-ai-studio").',
+        },
+        { status: 500 }
+      );
+    }
+
+    await connectDB();
+
+    const chatDoc = await ChatSessionModel.findOne({
+      _id: sessionId,
+      userId: session.user.id,
+    });
+
+    if (!chatDoc) {
+      return NextResponse.json(
+        { error: "Chat session not found." },
+        { status: 404 }
+      );
+    }
+
+    const targetIdx = chatDoc.messages.findIndex((m) => m.id === messageId);
+    if (targetIdx === -1) {
+      return NextResponse.json(
+        { error: "Target message not found." },
+        { status: 404 }
+      );
+    }
+
+    const targetMessage = chatDoc.messages[targetIdx];
+    const recentMessages = chatDoc.messages.slice(
+      Math.max(0, targetIdx - 3),
+      targetIdx + 1
+    );
+
+    const charDoc = await CharacterModel.findById(chatDoc.characterId).lean();
+    if (!charDoc) {
+      return NextResponse.json(
+        { error: "Character not found." },
+        { status: 404 }
+      );
+    }
+
+    const character = serializeCharacter(
+      charDoc as unknown as Record<string, unknown>
+    );
+
+    const chosenStyle =
+      style?.trim() || getDefaultStyleForCategory(character.category);
+    const chosenRatio = aspectRatio?.trim() || "3:4 Portrait (832×1152)";
+
+    // Use manual override verbatim if provided; otherwise generate a blunt visual prompt from context
+    const prompt = customPrompt?.trim()
+      ? customPrompt.trim().replace(/[{}]/g, "")
+      : await generateBluntVisualPrompt(
+          character,
+          targetMessage,
+          recentMessages,
+          chatDoc.userPersona
+        );
+
+    const imageClient = await Client.connect(imageSpaceId, {
+      ...(hfToken ? { token: hfToken as `hf_${string}` } : {}),
+    });
+
+    const prediction = await imageClient.predict("/generate", {
+      prompt,
+      negative_prompt: UNFILTERED_NEGATIVE_PROMPT,
+      style: chosenStyle,
+      aspect_ratio: chosenRatio,
+      seed: 0,
+      randomize_seed: true,
+      steps: 6,
+      guidance_scale: 2.0,
+      auto_tune: true,
+    });
+
+    const data = prediction.data as unknown[];
+    const tempImageUrl = extractGradioImageUrl(data?.[0]);
+    const usedSeed = typeof data?.[1] === "number" ? data[1] : undefined;
+    const finalPrompt = typeof data?.[2] === "string" ? data[2] : prompt;
+    const tuningProfile = typeof data?.[6] === "string" ? data[6] : undefined;
+
+    if (!tempImageUrl) {
+      return NextResponse.json(
+        { error: "Image Space did not return a valid image URL." },
+        { status: 502 }
+      );
+    }
+
+    const imgRes = await fetch(tempImageUrl, {
+      headers: hfToken ? { Authorization: `Bearer ${hfToken}` } : undefined,
+    });
+
+    if (!imgRes.ok) {
+      return NextResponse.json(
+        { error: `Failed to fetch generated image (${imgRes.status}).` },
+        { status: 502 }
+      );
+    }
+
+    const mimeType = imgRes.headers.get("content-type") || "image/webp";
+    const arrayBuffer = await imgRes.arrayBuffer();
+    const base64 = Buffer.from(arrayBuffer).toString("base64");
+    const permanentDataUrl = `data:${mimeType};base64,${base64}`;
+
+    const sceneImage = {
+      url: permanentDataUrl,
+      prompt: finalPrompt,
+      style: chosenStyle,
+      aspectRatio: chosenRatio,
+      seed: usedSeed,
+      tuningProfile,
+    };
+
+    targetMessage.sceneImage = sceneImage;
+    chatDoc.markModified("messages");
+    await chatDoc.save();
+
+    return NextResponse.json({ sceneImage });
+  } catch (error) {
+    console.error("[POST /api/scene-image]", error);
+    const message =
+      error instanceof Error
+        ? error.message
+        : "Failed to generate scene image.";
+    return NextResponse.json({ error: message }, { status: 500 });
+  }
+}
+
+
+===== E:\votee\src\app\api\sessions\[id]\route.ts =====
+
+
+===== E:\votee\src\app\api\sessions\route.ts =====
+
+import { NextResponse } from "next/server";
+import { getServerSession } from "next-auth";
+import mongoose from "mongoose";
+import { authOptions } from "@/lib/auth";
+import { connectDB } from "@/lib/mongodb";
+import CharacterModel from "@/models/Character";
+import ChatSessionModel from "@/models/ChatSession";
+import { ChatSession } from "@/types/roleplay";
+
+function formatNow() {
+  return new Date().toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function serializeSession(doc: Record<string, unknown>): ChatSession {
+  const persona = (doc.userPersona as { name?: string; details?: string }) || {};
+  return {
+    id: String(doc._id),
+    characterId: String(doc.characterId),
+    messages: Array.isArray(doc.messages)
+      ? (doc.messages as ChatSession["messages"])
+      : [],
+    updatedAt: doc.updatedAt ? new Date(doc.updatedAt as string).getTime() : Date.now(),
+    memoryNotes: String(doc.memoryNotes ?? ""),
+    userPersona: {
+      name: persona.name || "Traveler",
+      details: persona.details || "",
+    },
+  };
+}
+
+export async function GET() {
+  try {
+    const session = await getServerSession(authOptions);
+    if (!session?.user?.id) {
+      return NextResponse.json({ sessions: [] });
+    }
+
+    await connectDB();
+    const docs = await ChatSessionModel.find({ userId: session.user.id })
+      .sort({ updatedAt: -1 })
+      .lean();
+
+    return NextResponse.json({
+      sessions: docs.map((d) => serializeSession(d as unknown as Record<string, unknown>)),
+    });
+  } catch (error) {
+    console.error("[GET /api/sessions]", error);
+    return NextResponse.json(
+      { error: "Failed to load chat sessions." },
+      { status: 500 }
+    );
+  }
+}
+
+export async function POST(req: Request) {
+  try {
+    const session = await getServerSession(authOptions);
+    if (!session?.user?.id) {
+      return NextResponse.json(
+        { error: "Please sign in with Google to start chatting." },
+        { status: 401 }
+      );
+    }
+
+    const { characterId } = await req.json();
+    if (!characterId || !mongoose.Types.ObjectId.isValid(characterId)) {
+      return NextResponse.json(
+        { error: "Valid characterId is required." },
+        { status: 400 }
+      );
+    }
+
+    await connectDB();
+
+    const existing = await ChatSessionModel.findOne({
+      userId: session.user.id,
+      characterId,
+    }).lean();
+
+    if (existing) {
+      return NextResponse.json({
+        session: serializeSession(existing as unknown as Record<string, unknown>),
+      });
+    }
+
+    const character = await CharacterModel.findById(characterId);
+    if (!character) {
+      return NextResponse.json(
+        { error: "Character not found." },
+        { status: 404 }
+      );
+    }
+
+    const created = await ChatSessionModel.create({
+      userId: session.user.id,
+      characterId: character._id,
+      memoryNotes: "",
+      userPersona: {
+        name: session.user.name?.split(" ")[0] || "Traveler",
+        details: "",
+      },
+      messages: [
+        {
+          id: `msg-${Date.now()}`,
+          role: "assistant",
+          content: character.greeting,
+          timestamp: formatNow(),
+        },
+      ],
+    });
+
+    await CharacterModel.updateOne(
+      { _id: character._id },
+      { $inc: { chatsCount: 1 } }
+    );
+
+    return NextResponse.json(
+      { session: serializeSession(created.toObject() as unknown as Record<string, unknown>) },
+      { status: 201 }
+    );
+  } catch (error) {
+    console.error("[POST /api/sessions]", error);
+    return NextResponse.json(
+      { error: "Failed to create chat session." },
+      { status: 500 }
+    );
+  }
+}
+
+
+===== E:\votee\src\app\globals.css =====
+
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #ffffff;
+  --bg-rail: #f0f4f9;
+  --bg-surface-hover: #e9eef6;
+  --text-primary: #1f1f1f;
+  --text-secondary: #444746;
+  --text-muted: #747775;
+  --accent-blue: #0b57d0;
+  --accent-pill: #d3e3fd;
+  --border-subtle: #e3e7ed;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Subtle Gemini-style scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #d5dbe3;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #b8c2cf;
+}
+
+
+===== E:\votee\src\app\layout.tsx =====
+
+import type { Metadata } from "next";
+import Providers from "@/components/Providers";
+import "./globals.css";
+
+export const metadata: Metadata = {
+  title: "Lumina RP — Clean AI Character Roleplay",
+  description: "Minimalist AI character roleplay workspace powered by Hugging Face.",
+};
+
+export default function RootLayout({
+  children,
+}: Readonly<{
+  children: React.ReactNode;
+}>) {
+  return (
+    <html lang="en">
+      <head>
+        <link rel="preconnect" href="https://fonts.googleapis.com" />
+        <link
+          rel="preconnect"
+          href="https://fonts.gstatic.com"
+          crossOrigin="anonymous"
+        />
+        <link
+          href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+          rel="stylesheet"
+        />
+      </head>
+      <body className="font-sans bg-white text-[#1f1f1f] antialiased selection:bg-[#d3e3fd] selection:text-[#041e49]">
+        <Providers>{children}</Providers>
+      </body>
+    </html>
+  );
+}
+
+
+===== E:\votee\src\app\page.tsx =====
+
+"use client";
+
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { signIn, signOut, useSession } from "next-auth/react";
+import Sidebar from "@/components/Sidebar";
+import DiscoverView from "@/components/DiscoverView";
+import ChatView from "@/components/ChatView";
+import CreateCharacterModal from "@/components/CreateCharacterModal";
+import { Character, ChatSession, Message } from "@/types/roleplay";
+
+function formatNow() {
+  return new Date().toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+export default function HomePage() {
+  const { data: authSession, status: authStatus } = useSession();
+  const user = authSession?.user ?? null;
+
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [activeView, setActiveView] = useState<"discover" | "chat">("discover");
+  const [characters, setCharacters] = useState<Character[]>([]);
+  const [loadingCharacters, setLoadingCharacters] = useState(true);
+  const [sessions, setSessions] = useState<ChatSession[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [generatingImageMsgId, setGeneratingImageMsgId] = useState<
+    string | null
+  >(null);
+  const [isSummarizingMemory, setIsSummarizingMemory] = useState(false);
+
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const summarizingRef = useRef(false);
+
+  const handleGoogleSignIn = () => signIn("google");
+  const handleGoogleSignOut = () => {
+    setSessions([]);
+    setActiveSessionId(null);
+    setActiveView("discover");
+    signOut();
+  };
+
+  const fetchCharacters = useCallback(async () => {
+    setLoadingCharacters(true);
+    try {
+      const res = await fetch("/api/characters");
+      if (res.ok) {
+        const data = await res.json();
+        setCharacters(data.characters || []);
+      }
+    } catch (err) {
+      console.error("Failed to fetch characters:", err);
+    } finally {
+      setLoadingCharacters(false);
+    }
+  }, []);
+
+  const fetchSessions = useCallback(async () => {
+    if (!user) {
+      setSessions([]);
+      return;
+    }
+    try {
+      const res = await fetch("/api/sessions");
+      if (res.ok) {
+        const data = await res.json();
+        setSessions(data.sessions || []);
+      }
+    } catch (err) {
+      console.error("Failed to fetch sessions:", err);
+    }
+  }, [user]);
+
+  useEffect(() => {
+    if (authStatus === "loading") return;
+    fetchCharacters();
+    fetchSessions();
+  }, [authStatus, fetchCharacters, fetchSessions]);
+
+  const activeSession =
+    sessions.find((s) => s.id === activeSessionId) ?? null;
+  const activeCharacter = activeSession
+    ? characters.find((c) => c.id === activeSession.characterId) ?? null
+    : null;
+
+  const handleStartChat = async (character: Character) => {
+    if (!user) {
+      handleGoogleSignIn();
+      return;
+    }
+
+    const existing = sessions.find((s) => s.characterId === character.id);
+    if (existing) {
+      setActiveSessionId(existing.id);
+      setActiveView("chat");
+      return;
+    }
+
+    try {
+      const res = await fetch("/api/sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ characterId: character.id }),
+      });
+
+      if (!res.ok) return;
+      const data = await res.json();
+      const createdSession: ChatSession = data.session;
+
+      setSessions((prev) => [
+        createdSession,
+        ...prev.filter((s) => s.id !== createdSession.id),
+      ]);
+      setActiveSessionId(createdSession.id);
+      setActiveView("chat");
+    } catch (err) {
+      console.error("Failed to start chat session:", err);
+    }
+  };
+
+  const handleStopGenerating = () => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setIsGenerating(false);
+  };
+
+  const handleSummarizeMemory = async (sessionId: string, force = false) => {
+    if (summarizingRef.current) return;
+    summarizingRef.current = true;
+    setIsSummarizingMemory(true);
+
+    try {
+      const res = await fetch("/api/chat/memory", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId, force }),
+      });
+
+      if (!res.ok) return;
+      const data = await res.json();
+
+      if (data.updated && typeof data.memoryNotes === "string") {
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === sessionId
+              ? {
+                  ...s,
+                  memoryNotes: data.memoryNotes,
+                  lastSummarizedCount: data.lastSummarizedCount,
+                }
+              : s
+          )
+        );
+      }
+    } catch (err) {
+      console.warn("Background memory update skipped:", err);
+    } finally {
+      summarizingRef.current = false;
+      setIsSummarizingMemory(false);
+    }
+  };
+
+  const streamIntoMessage = async ({
+    sessionId,
+    targetMsgId,
+    targetSwipeIndex,
+    payload,
+  }: {
+    sessionId: string;
+    targetMsgId: string;
+    targetSwipeIndex: number;
+    payload: {
+      sessionId: string;
+      message?: string;
+      userMessageId?: string;
+      assistantMessageId?: string;
+      regenerate?: boolean;
+      continueTurn?: boolean;
+    };
+  }) => {
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    setIsGenerating(true);
+    let completedSuccessfully = false;
+
+    const updateTargetText = (text: string) => {
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === sessionId
+            ? {
+                ...s,
+                updatedAt: Date.now(),
+                messages: s.messages.map((m) => {
+                  if (m.id !== targetMsgId) return m;
+                  const swipes =
+                    m.swipes && m.swipes.length > 0 ? [...m.swipes] : [text];
+                  swipes[targetSwipeIndex] = text;
+                  return {
+                    ...m,
+                    content: text,
+                    swipes,
+                    activeSwipeIndex: targetSwipeIndex,
+                  };
+                }),
+              }
+            : s
+        )
+      );
+    };
+
+    try {
+      const res = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify(payload),
+      });
+
+      const contentType = res.headers.get("content-type") || "";
+
+      if (!res.ok) {
+        let errorMsg = `HTTP ${res.status}`;
+        if (contentType.includes("application/json")) {
+          const errJson = await res.json().catch(() => ({}));
+          errorMsg = errJson.error || errorMsg;
+        }
+        throw new Error(errorMsg);
+      }
+
+      if (!res.body) {
+        throw new Error("No readable stream returned from /api/chat.");
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let accumulated = "";
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        accumulated += decoder.decode(value, { stream: true });
+        updateTargetText(accumulated);
+      }
+
+      const finalText = accumulated.trim();
+      if (!finalText) {
+        throw new Error("Model returned an empty stream.");
+      }
+
+      if (!finalText.startsWith("*System Notice:*")) {
+        completedSuccessfully = true;
+      }
+    } catch (err) {
+      if ((err as Error)?.name === "AbortError") return;
+      const detail =
+        err instanceof Error ? err.message : "Unknown network error.";
+      updateTargetText(`*System Notice:* ${detail}`);
+    } finally {
+      abortControllerRef.current = null;
+      setIsGenerating(false);
+    }
+
+    // Trigger silent background memory check after the reply finishes cleanly
+    if (completedSuccessfully && !payload.regenerate) {
+      void handleSummarizeMemory(sessionId, false);
+    }
+  };
+
+  const handleSendMessage = async (content: string) => {
+    if (!activeSession || !activeCharacter) return;
+
+    const userMsgId = `msg-${Date.now()}`;
+    const aiMsgId = `msg-${Date.now() + 1}`;
+
+    const userMsg: Message = {
+      id: userMsgId,
+      role: "user",
+      content,
+      timestamp: formatNow(),
+    };
+
+    const placeholderAiMsg: Message = {
+      id: aiMsgId,
+      role: "assistant",
+      content: "",
+      timestamp: formatNow(),
+      swipes: [""],
+      activeSwipeIndex: 0,
+    };
+
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.id === activeSession.id
+          ? {
+              ...s,
+              messages: [...s.messages, userMsg, placeholderAiMsg],
+              updatedAt: Date.now(),
+            }
+          : s
+      )
+    );
+
+    await streamIntoMessage({
+      sessionId: activeSession.id,
+      targetMsgId: aiMsgId,
+      targetSwipeIndex: 0,
+      payload: {
+        sessionId: activeSession.id,
+        message: content,
+        userMessageId: userMsgId,
+        assistantMessageId: aiMsgId,
+      },
+    });
+  };
+
+  const handleGenerateSceneImage = async (
+    messageId: string,
+    options?: { style?: string; aspectRatio?: string; customPrompt?: string }
+  ) => {
+    if (!activeSession || generatingImageMsgId) return;
+    const sessionId = activeSession.id;
+
+    setGeneratingImageMsgId(messageId);
+    try {
+      const res = await fetch("/api/scene-image", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sessionId,
+          messageId,
+          style: options?.style,
+          aspectRatio: options?.aspectRatio,
+          customPrompt: options?.customPrompt,
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Scene image generation failed.");
+      }
+
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === sessionId
+            ? {
+                ...s,
+                messages: s.messages.map((m) =>
+                  m.id === messageId
+                    ? { ...m, sceneImage: data.sceneImage }
+                    : m
+                ),
+              }
+            : s
+        )
+      );
+    } catch (err) {
+      console.error("Scene image generation error:", err);
+      alert(
+        err instanceof Error ? err.message : "Could not generate scene image."
+      );
+    } finally {
+      setGeneratingImageMsgId(null);
+    }
+  };
+
+  const handleContinueChat = async () => {
+    if (!activeSession || !activeCharacter || isGenerating) return;
+
+    const aiMsgId = `msg-${Date.now() + 1}`;
+    const placeholderAiMsg: Message = {
+      id: aiMsgId,
+      role: "assistant",
+      content: "",
+      timestamp: formatNow(),
+      swipes: [""],
+      activeSwipeIndex: 0,
+    };
+
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.id === activeSession.id
+          ? {
+              ...s,
+              messages: [...s.messages, placeholderAiMsg],
+              updatedAt: Date.now(),
+            }
+          : s
+      )
+    );
+
+    await streamIntoMessage({
+      sessionId: activeSession.id,
+      targetMsgId: aiMsgId,
+      targetSwipeIndex: 0,
+      payload: {
+        sessionId: activeSession.id,
+        assistantMessageId: aiMsgId,
+        continueTurn: true,
+      },
+    });
+  };
+
+  const handleRegenerateLast = async () => {
+    if (!activeSession || !activeCharacter || isGenerating) return;
+    if (activeSession.messages.length <= 1) return;
+
+    const lastMsg = activeSession.messages[activeSession.messages.length - 1];
+    if (!lastMsg || lastMsg.role !== "assistant") return;
+
+    const existingSwipes =
+      lastMsg.swipes && lastMsg.swipes.length > 0
+        ? [...lastMsg.swipes]
+        : [lastMsg.content];
+    const nextSwipeIndex = existingSwipes.length;
+    const updatedSwipes = [...existingSwipes, ""];
+
+    // Append a blank swipe slot so pulsing dots display cleanly while keeping previous swipes
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.id === activeSession.id
+          ? {
+              ...s,
+              messages: s.messages.map((m) =>
+                m.id === lastMsg.id
+                  ? {
+                      ...m,
+                      content: "",
+                      swipes: updatedSwipes,
+                      activeSwipeIndex: nextSwipeIndex,
+                      timestamp: formatNow(),
+                    }
+                  : m
+              ),
+            }
+          : s
+      )
+    );
+
+    await streamIntoMessage({
+      sessionId: activeSession.id,
+      targetMsgId: lastMsg.id,
+      targetSwipeIndex: nextSwipeIndex,
+      payload: {
+        sessionId: activeSession.id,
+        regenerate: true,
+      },
+    });
+  };
+
+  const handleEditMessage = async (messageId: string, newContent: string) => {
+    if (!activeSession) return;
+    const sessionId = activeSession.id;
+
+    // Optimistic UI update
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.id === sessionId
+          ? {
+              ...s,
+              messages: s.messages.map((m) => {
+                if (m.id !== messageId) return m;
+                if (m.role !== "assistant") {
+                  return { ...m, content: newContent };
+                }
+                const swipes =
+                  m.swipes && m.swipes.length > 0
+                    ? [...m.swipes]
+                    : [newContent];
+                const idx = Math.min(
+                  m.activeSwipeIndex ?? 0,
+                  swipes.length - 1
+                );
+                swipes[idx] = newContent;
+                return {
+                  ...m,
+                  content: newContent,
+                  swipes,
+                  activeSwipeIndex: idx,
+                };
+              }),
+            }
+          : s
+      )
+    );
+
+    try {
+      await fetch(`/api/sessions/${sessionId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "editMessage",
+          messageId,
+          content: newContent,
+        }),
+      });
+    } catch (err) {
+      console.error("Failed to save edited message:", err);
+    }
+  };
+
+  const handleSwitchSwipe = async (messageId: string, nextIndex: number) => {
+    if (!activeSession) return;
+    const sessionId = activeSession.id;
+
+    // Optimistic UI update
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.id === sessionId
+          ? {
+              ...s,
+              messages: s.messages.map((m) => {
+                if (m.id !== messageId) return m;
+                const swipes =
+                  m.swipes && m.swipes.length > 0 ? m.swipes : [m.content];
+                if (nextIndex < 0 || nextIndex >= swipes.length) return m;
+                return {
+                  ...m,
+                  activeSwipeIndex: nextIndex,
+                  content: swipes[nextIndex],
+                };
+              }),
+            }
+          : s
+      )
+    );
+
+    try {
+      await fetch(`/api/sessions/${sessionId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "switchSwipe",
+          messageId,
+          swipeIndex: nextIndex,
+        }),
+      });
+    } catch (err) {
+      console.error("Failed to switch swipe:", err);
+    }
+  };
+
+  const handleResetChat = async () => {
+    if (!activeSession) return;
+    try {
+      const res = await fetch(`/api/sessions/${activeSession.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "reset" }),
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      setSessions((prev) =>
+        prev.map((s) => (s.id === activeSession.id ? data.session : s))
+      );
+    } catch (err) {
+      console.error("Failed to reset chat:", err);
+    }
+  };
+
+  const handleDeleteSession = async (sessionId: string) => {
+    try {
+      const res = await fetch(`/api/sessions/${sessionId}`, {
+        method: "DELETE",
+      });
+      if (!res.ok) return;
+
+      setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      if (activeSessionId === sessionId) {
+        setActiveSessionId(null);
+        setActiveView("discover");
+      }
+    } catch (err) {
+      console.error("Failed to delete session:", err);
+    }
+  };
+
+  const handleUpdateSessionMeta = async (
+    memoryNotes: string,
+    userPersona: { name: string; details: string }
+  ) => {
+    if (!activeSession) return;
+    try {
+      const res = await fetch(`/api/sessions/${activeSession.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ memoryNotes, userPersona }),
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      setSessions((prev) =>
+        prev.map((s) => (s.id === activeSession.id ? data.session : s))
+      );
+    } catch (err) {
+      console.error("Failed to save session context:", err);
+    }
+  };
+
+  const handleOpenCreateModal = () => {
+    if (!user) {
+      handleGoogleSignIn();
+      return;
+    }
+    setCreateModalOpen(true);
+  };
+
+  const handleCreateCharacter = async (newChar: Character) => {
+    try {
+      const res = await fetch("/api/characters", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(newChar),
+      });
+      if (!res.ok) return;
+
+      const data = await res.json();
+      const savedChar: Character = data.character;
+      setCharacters((prev) => [savedChar, ...prev]);
+      await handleStartChat(savedChar);
+    } catch (err) {
+      console.error("Failed to create character:", err);
+    }
+  };
+
+  return (
+    <div className="flex h-screen w-screen overflow-hidden bg-white">
+      <Sidebar
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed((p) => !p)}
+        activeView={activeView}
+        activeSessionId={activeSessionId}
+        sessions={sessions}
+        characters={characters}
+        user={user}
+        authLoading={authStatus === "loading"}
+        onSignIn={handleGoogleSignIn}
+        onSignOut={handleGoogleSignOut}
+        onSelectDiscover={() => setActiveView("discover")}
+        onSelectSession={(id) => {
+          setActiveSessionId(id);
+          setActiveView("chat");
+        }}
+        onDeleteSession={handleDeleteSession}
+        onOpenCreateModal={handleOpenCreateModal}
+      />
+
+      {activeView === "chat" && activeSession && activeCharacter ? (
+        <ChatView
+          character={activeCharacter}
+          session={activeSession}
+          isGenerating={isGenerating}
+          generatingImageMsgId={generatingImageMsgId}
+          isSummarizingMemory={isSummarizingMemory}
+          onSendMessage={handleSendMessage}
+          onContinueChat={handleContinueChat}
+          onGenerateSceneImage={handleGenerateSceneImage}
+          onRegenerateLast={handleRegenerateLast}
+          onSwitchSwipe={handleSwitchSwipe}
+          onEditMessage={handleEditMessage}
+          onResetChat={handleResetChat}
+          onUpdateSessionMeta={handleUpdateSessionMeta}
+          onSummarizeMemoryNow={() =>
+            activeSession && handleSummarizeMemory(activeSession.id, true)
+          }
+          onBackToDiscover={() => setActiveView("discover")}
+          onStopGenerating={handleStopGenerating}
+        />
+      ) : (
+        <DiscoverView
+          characters={characters}
+          loading={loadingCharacters}
+          user={user}
+          onSignIn={handleGoogleSignIn}
+          onStartChat={handleStartChat}
+          onOpenCreateModal={handleOpenCreateModal}
+        />
+      )}
+
+      <CreateCharacterModal
+        open={createModalOpen}
+        onClose={() => setCreateModalOpen(false)}
+        onCreate={handleCreateCharacter}
+      />
+    </div>
+  );
+}
+
+
+===== E:\votee\src\components\ChatView.tsx =====
+
+"use client";
+
+import React, { useEffect, useRef, useState } from "react";
+import { motion, AnimatePresence } from "framer-motion";
+import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowUp,
+  BookOpen,
+  Brain,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Download,
+  FastForward,
+  Image as ImageIcon,
+  Loader2,
+  Maximize2,
+  Pencil,
+  RefreshCw,
+  RotateCcw,
+  SlidersHorizontal,
+  Sparkles,
+  Square,
+  User,
+  Wand2,
+  X,
+} from "lucide-react";
+import { Character, ChatSession, Message } from "@/types/roleplay";
+import {
+  SCENE_ASPECT_RATIOS,
+  SCENE_STYLES,
+  getDefaultStyleForCategory,
+} from "@/lib/scene-prompt";
+
+interface ChatViewProps {
+  character: Character;
+  session: ChatSession;
+  isGenerating: boolean;
+  generatingImageMsgId: string | null;
+  isSummarizingMemory: boolean;
+  onSendMessage: (content: string) => void;
+  onContinueChat: () => void;
+  onGenerateSceneImage: (
+    messageId: string,
+    options?: { style?: string; aspectRatio?: string; customPrompt?: string }
+  ) => void;
+  onRegenerateLast: () => void;
+  onSwitchSwipe: (messageId: string, nextIndex: number) => void;
+  onEditMessage: (messageId: string, newContent: string) => void;
+  onResetChat: () => void;
+  onUpdateSessionMeta: (
+    memoryNotes: string,
+    userPersona: { name: string; details: string }
+  ) => void;
+  onSummarizeMemoryNow: () => void;
+  onBackToDiscover: () => void;
+  onStopGenerating: () => void;
+}
+
+/** Renders *narration/actions* in subtle italicized roleplay style */
+/** Renders *narration/actions* in subtle italicized roleplay style (including unclosed line-end asterisks) */
+function formatRoleplayText(text: string) {
+  return text.split("\n").map((line, lineIdx, lines) => {
+    const segments = line.split(/(\*\*[^*]+\*\*|\*[^*]+\*|\*(?!\s)[^*]+$)/g);
+
+    return (
+      <React.Fragment key={lineIdx}>
+        {segments.map((segment, index) => {
+          if (!segment) return null;
+
+          if (
+            segment.startsWith("**") &&
+            segment.endsWith("**") &&
+            segment.length > 4
+          ) {
+            return (
+              <strong key={index} className="font-semibold text-[#1f1f1f]">
+                {segment.slice(2, -2)}
+              </strong>
+            );
+          }
+
+          if (
+            segment.startsWith("*") &&
+            !segment.startsWith("**") &&
+            !/^\*\s/.test(segment) &&
+            segment.length > 1
+          ) {
+            const isClosed = segment.endsWith("*") && segment.length > 2;
+            const innerText = isClosed
+              ? segment.slice(1, -1)
+              : segment.slice(1);
+
+            if (innerText.trim().length > 0) {
+              return (
+                <em key={index} className="text-[#5f6368] italic font-normal">
+                  {innerText}
+                </em>
+              );
+            }
+          }
+
+          return <span key={index}>{segment}</span>;
+        })}
+        {lineIdx < lines.length - 1 && "\n"}
+      </React.Fragment>
+    );
+  });
+} 
+
+export default function ChatView({
+  character,
+  session,
+  isGenerating,
+  generatingImageMsgId,
+  isSummarizingMemory,
+  onSendMessage,
+  onContinueChat,
+  onGenerateSceneImage,
+  onRegenerateLast,
+  onSwitchSwipe,
+  onEditMessage,
+  onResetChat,
+  onUpdateSessionMeta,
+  onSummarizeMemoryNow,
+  onBackToDiscover,
+  onStopGenerating,
+}: ChatViewProps) {
+  const [input, setInput] = useState("");
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState("");
+
+  const [memoryDraft, setMemoryDraft] = useState(session.memoryNotes);
+  const [personaName, setPersonaName] = useState(session.userPersona.name);
+  const [personaDetails, setPersonaDetails] = useState(
+    session.userPersona.details
+  );
+
+  const [scenePickerMsgId, setScenePickerMsgId] = useState<string | null>(null);
+  const [sceneStyle, setSceneStyle] = useState<string>(() =>
+    getDefaultStyleForCategory(character.category)
+  );
+  const [sceneRatio, setSceneRatio] = useState<string>(
+    "3:4 Portrait (832×1152)"
+  );
+  const [customScenePrompt, setCustomScenePrompt] = useState("");
+  const [lightboxImage, setLightboxImage] = useState<{
+    url: string;
+    prompt: string;
+  } | null>(null);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const bottomRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const editTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const msgRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  const lastRawMessage = session.messages[session.messages.length - 1];
+  const prevMsgCountRef = useRef(session.messages.length);
+  const prevSessionIdRef = useRef(session.id);
+
+  const updateScrollButtonVisibility = () => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setShowScrollToBottom(distanceFromBottom > 140);
+  };
+
+  const scrollToBottom = () => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  };
+
+  useEffect(() => {
+    const id = requestAnimationFrame(updateScrollButtonVisibility);
+    return () => cancelAnimationFrame(id);
+  }, [session.id, session.messages.length, generatingImageMsgId]);
+
+  useEffect(() => {
+    setSceneStyle(getDefaultStyleForCategory(character.category));
+    setScenePickerMsgId(null);
+    setCustomScenePrompt("");
+  }, [character.id, character.category]);
+
+  useEffect(() => {
+    setMemoryDraft(session.memoryNotes);
+    setPersonaName(session.userPersona.name);
+    setPersonaDetails(session.userPersona.details);
+    setEditingMsgId(null);
+    setEditDraft("");
+    setScenePickerMsgId(null);
+    setCustomScenePrompt("");
+  }, [session.id, session.memoryNotes, session.userPersona]);
+
+  useEffect(() => {
+    if (isGenerating) {
+      setEditingMsgId(null);
+      setScenePickerMsgId(null);
+    }
+  }, [isGenerating]);
+
+  // Only auto-scroll to the bottom on chat switch, newly added message, or live text streaming
+  useEffect(() => {
+    const isNewSession = prevSessionIdRef.current !== session.id;
+    const isNewMessage = session.messages.length > prevMsgCountRef.current;
+
+    prevSessionIdRef.current = session.id;
+    prevMsgCountRef.current = session.messages.length;
+
+    if (isNewSession || isNewMessage || isGenerating) {
+      bottomRef.current?.scrollIntoView({
+        behavior: isNewSession ? "auto" : "smooth",
+      });
+    }
+  }, [
+    session.id,
+    session.messages.length,
+    lastRawMessage?.content,
+    isGenerating,
+  ]);
+
+  // Keep the message being visualized gently in view without jumping to the bottom
+  useEffect(() => {
+    if (!generatingImageMsgId) return;
+    msgRefs.current[generatingImageMsgId]?.scrollIntoView({
+      behavior: "smooth",
+      block: "nearest",
+    });
+  }, [generatingImageMsgId]);
+
+  useEffect(() => {
+    if (editingMsgId && editTextareaRef.current) {
+      const el = editTextareaRef.current;
+      el.focus();
+      el.style.height = "auto";
+      el.style.height = `${el.scrollHeight}px`;
+      el.setSelectionRange(el.value.length, el.value.length);
+    }
+  }, [editingMsgId]);
+
+  const handleSubmit = () => {
+    const trimmed = input.trim();
+    if (!trimmed || isGenerating) return;
+    onSendMessage(trimmed);
+    setInput("");
+    if (textareaRef.current) {
+      textareaRef.current.style.height = "auto";
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      handleSubmit();
+    }
+  };
+
+  const insertActionWrapper = () => {
+    const el = textareaRef.current;
+    if (!el) {
+      setInput((prev) => `${prev}*action* `);
+      return;
+    }
+    const start = el.selectionStart;
+    const end = el.selectionEnd;
+    const selected = input.slice(start, end) || "action";
+    const updated = `${input.slice(0, start)}*${selected}*${input.slice(end)}`;
+    setInput(updated);
+    requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(start + 1, start + 1 + selected.length);
+    });
+  };
+
+  const handleCopy = async (id: string, text: string) => {
+    await navigator.clipboard.writeText(text);
+    setCopiedId(id);
+    setTimeout(() => setCopiedId(null), 1600);
+  };
+
+  const startEditing = (msg: Message) => {
+    if (isGenerating) return;
+    setEditingMsgId(msg.id);
+    setEditDraft(msg.content);
+  };
+
+  const cancelEditing = () => {
+    setEditingMsgId(null);
+    setEditDraft("");
+  };
+
+  const saveEditing = (msgId: string) => {
+    const trimmed = editDraft.trim();
+    if (!trimmed) return;
+    onEditMessage(msgId, trimmed);
+    setEditingMsgId(null);
+    setEditDraft("");
+  };
+
+  const handleSaveMeta = () => {
+    onUpdateSessionMeta(memoryDraft, {
+      name: personaName.trim() || "Traveler",
+      details: personaDetails.trim(),
+    });
+  };
+
+  const triggerSceneGeneration = (msgId: string) => {
+    if (generatingImageMsgId !== null) return;
+    const manual = customScenePrompt.trim();
+    setScenePickerMsgId(null);
+    setCustomScenePrompt("");
+    onGenerateSceneImage(msgId, {
+      style: sceneStyle,
+      aspectRatio: sceneRatio,
+      customPrompt: manual || undefined,
+    });
+  };
+
+  // Only render messages with actual text so empty streaming placeholders never show premature headers/buttons
+  const visibleMessages = session.messages.filter(
+    (m) => m.content.trim().length > 0
+  );
+
+  const isWaitingForFirstToken =
+    isGenerating &&
+    (!lastRawMessage ||
+      lastRawMessage.role === "user" ||
+      lastRawMessage.content.trim().length === 0);
+
+  const showSuggestions = session.messages.length <= 2 && !isGenerating;
+
+  return (
+    <div className="flex-1 h-screen flex bg-white overflow-hidden">
+      {/* Main Chat Column */}
+      <div className="flex-1 flex flex-col min-w-0 h-full">
+        {/* Minimal Gemini-style Header */}
+        <header className="shrink-0 h-16 px-4 sm:px-6 border-b border-[#e3e7ed]/70 bg-white/90 backdrop-blur-md flex items-center justify-between">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={onBackToDiscover}
+              title="Back to Discover"
+              className="p-2 rounded-full hover:bg-[#f0f4f9] text-[#444746] transition-colors cursor-pointer"
+            >
+              <ArrowLeft className="w-4 h-4" />
+            </button>
+
+            <div
+              className={`w-9 h-9 rounded-full flex items-center justify-center text-xs font-semibold shrink-0 ${character.avatarBg} ${character.avatarText}`}
+            >
+              {character.avatarInitials}
+            </div>
+
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h2 className="font-semibold text-[15px] text-[#1f1f1f] truncate">
+                  {character.name}
+                </h2>
+                <span className="hidden sm:inline-block text-[11px] font-medium px-2 py-0.5 rounded-full bg-[#f0f4f9] text-[#444746]">
+                  {character.category}
+                </span>
+              </div>
+              <p className="text-xs text-[#747775] truncate">
+                {character.tagline}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            {isSummarizingMemory && (
+              <span className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#e8f0fe] text-[#0b57d0] text-[11px] font-medium">
+                <Loader2 className="w-3 h-3 animate-spin" />
+                <span>Updating memory...</span>
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={onResetChat}
+              title="Restart roleplay"
+              className="p-2.5 rounded-full hover:bg-[#f0f4f9] text-[#444746] transition-colors cursor-pointer"
+            >
+              <RotateCcw className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setDrawerOpen((prev) => !prev)}
+              title="Character scenario & memory"
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-medium transition-colors cursor-pointer ${
+                drawerOpen
+                  ? "bg-[#d3e3fd] text-[#041e49]"
+                  : "bg-[#f0f4f9] hover:bg-[#e1e7ef] text-[#1f1f1f]"
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Context</span>
+            </button>
+          </div>
+        </header>
+
+        {/* Scrollable Message Thread */}
+        <div className="relative flex-1 min-h-0 flex flex-col">
+          <div
+            ref={scrollContainerRef}
+            onScroll={updateScrollButtonVisibility}
+            className="flex-1 overflow-y-auto px-4 sm:px-6 py-8"
+          >
+            <div className="max-w-3xl mx-auto space-y-7">
+              {/* Compact Scenario Banner */}
+              <div className="p-4 rounded-2xl bg-[#f8fafd] border border-[#e3e7ed]/80 flex items-start gap-3">
+                <BookOpen className="w-4 h-4 text-[#0b57d0] shrink-0 mt-0.5" />
+                <div className="text-xs leading-relaxed text-[#444746]">
+                  <span className="font-semibold text-[#1f1f1f]">Scene: </span>
+                  {character.scenario}
+                </div>
+              </div>
+
+              {/* Messages */}
+              {visibleMessages.map((msg, idx) => {
+                const isUser = msg.role === "user";
+                const isLastVisible = idx === visibleMessages.length - 1;
+                const isLastAssistant = !isUser && isLastVisible;
+                const isStreamingThisMessage = isLastAssistant && isGenerating;
+                const isEditing = editingMsgId === msg.id;
+
+                const swipes =
+                  msg.swipes && msg.swipes.length > 0
+                    ? msg.swipes
+                    : [msg.content];
+                const activeSwipeIdx = Math.min(
+                  msg.activeSwipeIndex ?? 0,
+                  swipes.length - 1
+                );
+                const totalSwipes = swipes.length;
+                const canRegenerateOrSwipeNew =
+                  isLastAssistant && visibleMessages.length > 1;
+                const showSwipeSwitcher = !isUser && totalSwipes > 1;
+
+                return (
+                  <motion.div
+                    key={msg.id}
+                    ref={(el) => {
+                      msgRefs.current[msg.id] = el;
+                    }}
+                    data-msg-id={msg.id}
+                    initial={{ opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.2 }}
+                    className={`flex ${isUser ? "justify-end" : "justify-start"}`}
+                  >
+                    {isUser ? (
+                      <div className="group flex flex-col items-end max-w-[85%] sm:max-w-[76%] w-full">
+                        {isEditing ? (
+                          <div className="w-full rounded-3xl bg-[#f8fafd] border border-[#0b57d0]/40 p-3.5 shadow-xs">
+                            <textarea
+                              ref={editTextareaRef}
+                              rows={2}
+                              value={editDraft}
+                              onChange={(e) => {
+                                setEditDraft(e.target.value);
+                                e.target.style.height = "auto";
+                                e.target.style.height = `${e.target.scrollHeight}px`;
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === "Escape") cancelEditing();
+                                if (
+                                  e.key === "Enter" &&
+                                  (e.metaKey || e.ctrlKey)
+                                ) {
+                                  e.preventDefault();
+                                  saveEditing(msg.id);
+                                }
+                              }}
+                              className="w-full resize-none bg-transparent text-[15px] leading-relaxed text-[#1f1f1f] focus:outline-none"
+                            />
+                            <div className="mt-2.5 flex items-center justify-between gap-2">
+                              <span className="text-[11px] text-[#747775]">
+                                Ctrl+Enter to save · Esc to cancel
+                              </span>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={cancelEditing}
+                                  className="px-3 py-1.5 rounded-full hover:bg-[#e9eef6] text-xs font-medium text-[#444746] cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => saveEditing(msg.id)}
+                                  disabled={!editDraft.trim()}
+                                  className="px-3.5 py-1.5 rounded-full bg-[#0b57d0] hover:bg-[#0842a0] disabled:bg-[#d5dbe3] text-white text-xs font-medium cursor-pointer"
+                                >
+                                  Save
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        ) : (
+                          <>
+                            <div className="rounded-3xl rounded-tr-md bg-[#f0f4f9] px-5 py-3.5 text-[15px] leading-relaxed text-[#1f1f1f] whitespace-pre-wrap">
+                              {formatRoleplayText(msg.content)}
+                            </div>
+
+                            {!isGenerating && (
+                              <div className="mt-1 flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                                <button
+                                  type="button"
+                                  onClick={() => startEditing(msg)}
+                                  title="Edit message"
+                                  className="p-1.5 rounded-full hover:bg-[#f0f4f9] text-[#747775] hover:text-[#1f1f1f] transition-colors cursor-pointer"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopy(msg.id, msg.content)}
+                                  title="Copy message"
+                                  className="p-1.5 rounded-full hover:bg-[#f0f4f9] text-[#747775] hover:text-[#1f1f1f] transition-colors cursor-pointer"
+                                >
+                                  {copiedId === msg.id ? (
+                                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                  ) : (
+                                    <Copy className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="flex items-start gap-3.5 max-w-[92%] sm:max-w-[88%] w-full">
+                        <div
+                          className={`w-8 h-8 rounded-full flex items-center justify-center text-[11px] font-semibold shrink-0 mt-0.5 ${character.avatarBg} ${character.avatarText}`}
+                        >
+                          {character.avatarInitials}
+                        </div>
+
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2 mb-1">
+                            <span className="text-xs font-semibold text-[#1f1f1f]">
+                              {character.name}
+                            </span>
+                            <span className="text-[11px] text-[#747775]">
+                              {msg.timestamp}
+                            </span>
+                          </div>
+
+                          {isEditing ? (
+                            <div className="rounded-2xl bg-[#f8fafd] border border-[#0b57d0]/40 p-3.5">
+                              <textarea
+                                ref={editTextareaRef}
+                                rows={3}
+                                value={editDraft}
+                                onChange={(e) => {
+                                  setEditDraft(e.target.value);
+                                  e.target.style.height = "auto";
+                                  e.target.style.height = `${e.target.scrollHeight}px`;
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Escape") cancelEditing();
+                                  if (
+                                    e.key === "Enter" &&
+                                    (e.metaKey || e.ctrlKey)
+                                  ) {
+                                    e.preventDefault();
+                                    saveEditing(msg.id);
+                                  }
+                                }}
+                                className="w-full resize-none bg-transparent text-[15px] leading-[1.7] text-[#1f1f1f] focus:outline-none"
+                              />
+                              <div className="mt-2.5 flex items-center justify-between gap-2">
+                                <span className="text-[11px] text-[#747775]">
+                                  Use *asterisks* for actions · Ctrl+Enter to save
+                                </span>
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={cancelEditing}
+                                    className="px-3 py-1.5 rounded-full hover:bg-[#e9eef6] text-xs font-medium text-[#444746] cursor-pointer"
+                                  >
+                                    Cancel
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => saveEditing(msg.id)}
+                                    disabled={!editDraft.trim()}
+                                    className="px-3.5 py-1.5 rounded-full bg-[#0b57d0] hover:bg-[#0842a0] disabled:bg-[#d5dbe3] text-white text-xs font-medium cursor-pointer"
+                                  >
+                                    Save
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          ) : (
+                            <>
+                              <div className="text-[15px] leading-[1.7] text-[#1f1f1f] whitespace-pre-wrap font-semibold">
+                                {formatRoleplayText(msg.content)}
+                              </div>
+
+                              {/* Action Bar: hidden while this message is actively streaming */}
+                              {!isStreamingThisMessage && (
+                                <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                                  {/* Swipeable Alternate Replies (< 1 / 3 >) */}
+                                  {showSwipeSwitcher && (
+                                    <div className="inline-flex items-center gap-0.5 rounded-full bg-[#f8fafd] border border-[#e3e7ed] px-1 py-0.5 mr-1">
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          onSwitchSwipe(
+                                            msg.id,
+                                            activeSwipeIdx - 1
+                                          )
+                                        }
+                                        disabled={
+                                          activeSwipeIdx === 0 || isGenerating
+                                        }
+                                        title="Previous reply"
+                                        className="p-1 rounded-full hover:bg-[#e9eef6] text-[#444746] disabled:opacity-30 transition-colors cursor-pointer disabled:cursor-not-allowed"
+                                      >
+                                        <ChevronLeft className="w-3.5 h-3.5" />
+                                      </button>
+
+                                      <span className="px-1.5 text-[11px] font-medium text-[#444746] tabular-nums select-none">
+                                        {activeSwipeIdx + 1} / {totalSwipes}
+                                      </span>
+
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          if (activeSwipeIdx < totalSwipes - 1) {
+                                            onSwitchSwipe(
+                                              msg.id,
+                                              activeSwipeIdx + 1
+                                            );
+                                          } else if (canRegenerateOrSwipeNew) {
+                                            onRegenerateLast();
+                                          }
+                                        }}
+                                        disabled={
+                                          isGenerating ||
+                                          (activeSwipeIdx === totalSwipes - 1 &&
+                                            !canRegenerateOrSwipeNew)
+                                        }
+                                        title={
+                                          activeSwipeIdx < totalSwipes - 1
+                                            ? "Next reply"
+                                            : "Generate alternate reply"
+                                        }
+                                        className="p-1 rounded-full hover:bg-[#e9eef6] text-[#444746] disabled:opacity-30 transition-colors cursor-pointer disabled:cursor-not-allowed"
+                                      >
+                                        <ChevronRight className="w-3.5 h-3.5" />
+                                      </button>
+                                    </div>
+                                  )}
+
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleCopy(msg.id, msg.content)
+                                    }
+                                    title="Copy response"
+                                    className="p-1.5 rounded-full hover:bg-[#f0f4f9] text-[#747775] hover:text-[#1f1f1f] transition-colors cursor-pointer"
+                                  >
+                                    {copiedId === msg.id ? (
+                                      <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                    ) : (
+                                      <Copy className="w-3.5 h-3.5" />
+                                    )}
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => startEditing(msg)}
+                                    disabled={isGenerating}
+                                    title="Edit response"
+                                    className="p-1.5 rounded-full hover:bg-[#f0f4f9] text-[#747775] hover:text-[#1f1f1f] transition-colors cursor-pointer disabled:opacity-40"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                  </button>
+
+                                  {canRegenerateOrSwipeNew && (
+                                    <button
+                                      type="button"
+                                      onClick={onRegenerateLast}
+                                      disabled={isGenerating}
+                                      title="Generate another reply"
+                                      className="p-1.5 rounded-full hover:bg-[#f0f4f9] text-[#747775] hover:text-[#1f1f1f] transition-colors cursor-pointer disabled:opacity-40"
+                                    >
+                                      <RefreshCw className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+
+                                  {isLastAssistant && (
+                                    <button
+                                      type="button"
+                                      onClick={onContinueChat}
+                                      disabled={isGenerating}
+                                      title="Forward / Continue response"
+                                      className="p-1.5 rounded-full hover:bg-[#f0f4f9] text-[#747775] hover:text-[#0b57d0] transition-colors cursor-pointer disabled:opacity-40"
+                                    >
+                                      <FastForward className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setCustomScenePrompt("");
+                                      setScenePickerMsgId((prev) =>
+                                        prev === msg.id ? null : msg.id
+                                      );
+                                    }}
+                                    disabled={
+                                      isGenerating ||
+                                      generatingImageMsgId !== null
+                                    }
+                                    title="Visualize this scene"
+                                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-40 ${
+                                      scenePickerMsgId === msg.id
+                                        ? "bg-[#d3e3fd] text-[#041e49]"
+                                        : "hover:bg-[#f0f4f9] text-[#5f6368] hover:text-[#0b57d0]"
+                                    }`}
+                                  >
+                                    {generatingImageMsgId === msg.id ? (
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0b57d0]" />
+                                    ) : (
+                                      <ImageIcon className="w-3.5 h-3.5" />
+                                    )}
+                                    <span>
+                                      {msg.sceneImage ? "Re-imagine" : "Scene"}
+                                    </span>
+                                  </button>
+                                </div>
+                              )}
+
+                              {/* Inline Scene Style, Ratio & Raw Prompt Override Picker */}
+                              <AnimatePresence>
+                                {scenePickerMsgId === msg.id && (
+                                  <motion.div
+                                    initial={{ opacity: 0, y: -4 }}
+                                    animate={{ opacity: 1, y: 0 }}
+                                    exit={{ opacity: 0, y: -4 }}
+                                    className="mt-3 p-3.5 rounded-2xl bg-[#f8fafd] border border-[#e3e7ed] space-y-3"
+                                  >
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      {SCENE_STYLES.map((st) => (
+                                        <button
+                                          key={st}
+                                          type="button"
+                                          onClick={() => setSceneStyle(st)}
+                                          className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors cursor-pointer ${
+                                            sceneStyle === st
+                                              ? "bg-[#d3e3fd] text-[#041e49]"
+                                              : "bg-white border border-[#e3e7ed] text-[#444746] hover:bg-[#f0f4f9]"
+                                          }`}
+                                        >
+                                          {st}
+                                        </button>
+                                      ))}
+                                    </div>
+
+                                    <input
+                                      type="text"
+                                      value={customScenePrompt}
+                                      onChange={(e) =>
+                                        setCustomScenePrompt(e.target.value)
+                                      }
+                                      onKeyDown={(e) => {
+                                        if (e.key === "Enter") {
+                                          e.preventDefault();
+                                          triggerSceneGeneration(msg.id);
+                                        }
+                                      }}
+                                      placeholder="Optional: override with your own exact visual prompt (leave blank for auto)..."
+                                      className="w-full px-3 py-2 rounded-xl bg-white border border-[#e3e7ed] text-xs text-[#1f1f1f] placeholder:text-[#747775] focus:outline-none focus:border-[#0b57d0]"
+                                    />
+
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        {SCENE_ASPECT_RATIOS.map((r) => {
+                                          const shortLabel = r.split(" ")[0];
+                                          return (
+                                            <button
+                                              key={r}
+                                              type="button"
+                                              onClick={() => setSceneRatio(r)}
+                                              className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors cursor-pointer ${
+                                                sceneRatio === r
+                                                  ? "bg-[#1f1f1f] text-white"
+                                                  : "bg-white border border-[#e3e7ed] text-[#444746] hover:bg-[#f0f4f9]"
+                                              }`}
+                                            >
+                                              {shortLabel}
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          triggerSceneGeneration(msg.id)
+                                        }
+                                        disabled={generatingImageMsgId !== null}
+                                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#0b57d0] hover:bg-[#0842a0] text-white text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
+                                      >
+                                        <Wand2 className="w-3.5 h-3.5" />
+                                        <span>Generate Scene</span>
+                                      </button>
+                                    </div>
+                                  </motion.div>
+                                )}
+                              </AnimatePresence>
+
+                              {/* Scene Generation Loading Shimmer */}
+                              {generatingImageMsgId === msg.id && (
+                                <div className="mt-3.5 rounded-2xl border border-[#e3e7ed] bg-[#f8fafd] p-4 flex items-center gap-3 max-w-lg">
+                                  <div className="w-10 h-10 rounded-xl bg-[#d3e3fd] flex items-center justify-center shrink-0">
+                                    <Loader2 className="w-5 h-5 text-[#0b57d0] animate-spin" />
+                                  </div>
+                                  <div>
+                                    <p className="text-xs font-semibold text-[#1f1f1f]">
+                                      Visualizing scene with ZeroGPU...
+                                    </p>
+                                    <p className="text-[11px] text-[#747775]">
+                                      {sceneStyle} · {sceneRatio.split(" ")[0]}
+                                    </p>
+                                  </div>
+                                </div>
+                              )}
+
+                              {/* Generated Scene Image Card */}
+                              {msg.sceneImage &&
+                                generatingImageMsgId !== msg.id && (
+                                  <motion.div
+                                    initial={{ opacity: 0, scale: 0.98 }}
+                                    animate={{ opacity: 1, scale: 1 }}
+                                    className="mt-3.5 overflow-hidden rounded-2xl border border-[#e3e7ed] bg-[#f8fafd] max-w-lg group/scene"
+                                  >
+                                    <div className="relative">
+                                      <img
+                                        src={msg.sceneImage.url}
+                                        alt={`Scene with ${character.name}`}
+                                        onClick={() =>
+                                          setLightboxImage({
+                                            url: msg.sceneImage!.url,
+                                            prompt: msg.sceneImage!.prompt,
+                                          })
+                                        }
+                                        className="w-full h-auto max-h-[420px] object-cover cursor-zoom-in block"
+                                      />
+                                      <div className="absolute top-2.5 right-2.5 flex items-center gap-1.5 opacity-0 group-hover/scene:opacity-100 transition-opacity">
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setLightboxImage({
+                                              url: msg.sceneImage!.url,
+                                              prompt: msg.sceneImage!.prompt,
+                                            })
+                                          }
+                                          title="View fullscreen"
+                                          className="p-2 rounded-full bg-white/90 hover:bg-white text-[#1f1f1f] shadow-xs cursor-pointer"
+                                        >
+                                          <Maximize2 className="w-3.5 h-3.5" />
+                                        </button>
+                                        <a
+                                          href={msg.sceneImage.url}
+                                          download={`${character.name
+                                            .toLowerCase()
+                                            .replace(/\s+/g, "-")}-scene.webp`}
+                                          title="Download scene image"
+                                          className="p-2 rounded-full bg-white/90 hover:bg-white text-[#1f1f1f] shadow-xs cursor-pointer"
+                                        >
+                                          <Download className="w-3.5 h-3.5" />
+                                        </a>
+                                      </div>
+                                    </div>
+
+                                    <div className="px-3.5 py-2 flex items-center justify-between gap-2 text-[11px] text-[#5f6368] border-t border-[#e3e7ed]/80">
+                                      <span className="truncate">
+                                        {msg.sceneImage.style} ·{" "}
+                                        {
+                                          msg.sceneImage.aspectRatio.split(
+                                            " "
+                                          )[0]
+                                        }
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          onGenerateSceneImage(msg.id, {
+                                            style: msg.sceneImage!.style,
+                                            aspectRatio:
+                                              msg.sceneImage!.aspectRatio,
+                                          })
+                                        }
+                                        disabled={generatingImageMsgId !== null}
+                                        className="inline-flex items-center gap-1 font-medium text-[#0b57d0] hover:underline shrink-0 cursor-pointer disabled:opacity-40"
+                                      >
+                                        <RefreshCw className="w-3 h-3" />
+                                        <span>Regenerate</span>
+                                      </button>
+                                    </div>
+                                  </motion.div>
+                                )}
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </motion.div>
+                );
+              })}
+
+              {/* Typing Indicator: shown ONLY while waiting for the very first token */}
+              {isWaitingForFirstToken && (
+                <div className="flex items-start gap-3.5">
+                  <div
+                    className={`w-8 h-8 rounded-full flex items-center justify-center text-[11px] font-semibold shrink-0 ${character.avatarBg} ${character.avatarText}`}
+                  >
+                    {character.avatarInitials}
+                  </div>
+                  <div className="py-2.5 flex items-center gap-1.5">
+                    <span className="w-2 h-2 rounded-full bg-[#0b57d0]/60 animate-bounce [animation-delay:-0.2s]" />
+                    <span className="w-2 h-2 rounded-full bg-[#0b57d0]/60 animate-bounce [animation-delay:-0.1s]" />
+                    <span className="w-2 h-2 rounded-full bg-[#0b57d0]/60 animate-bounce" />
+                  </div>
+                </div>
+              )}
+
+              <div ref={bottomRef} />
+            </div>
+          </div>
+
+          {/* Floating Scroll-to-Bottom Button */}
+          <AnimatePresence>
+            {showScrollToBottom && (
+              <motion.button
+                type="button"
+                initial={{ opacity: 0, y: 8, scale: 0.92 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 8, scale: 0.92 }}
+                transition={{ duration: 0.16 }}
+                onClick={scrollToBottom}
+                title="Jump to latest message"
+                aria-label="Jump to latest message"
+                className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 w-9 h-9 rounded-full bg-white hover:bg-[#f0f4f9] border border-[#e3e7ed] shadow-md text-[#444746] hover:text-[#0b57d0] flex items-center justify-center transition-colors cursor-pointer"
+              >
+                <ArrowDown className="w-4 h-4" />
+              </motion.button>
+            )}
+          </AnimatePresence>
+        </div>
+
+        {/* Bottom Composer */}
+        <div className="shrink-0 bg-white px-4 sm:px-6 pt-2 pb-5">
+          <div className="max-w-3xl mx-auto">
+            {/* Smart Roleplay Suggestion Chips */}
+            {showSuggestions && character.suggestedReplies.length > 0 && (
+              <div className="flex flex-wrap gap-2 mb-3">
+                {character.suggestedReplies.map((suggestion, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    onClick={() => onSendMessage(suggestion)}
+                    className="text-left text-xs px-3.5 py-2 rounded-2xl bg-[#f8fafd] hover:bg-[#f0f4f9] border border-[#e3e7ed] text-[#444746] hover:text-[#1f1f1f] transition-colors cursor-pointer"
+                  >
+                    {suggestion}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {/* Gemini Floating Pill Input */}
+            <div className="rounded-[28px] bg-[#f0f4f9] focus-within:bg-white focus-within:ring-2 focus-within:ring-[#0b57d0]/25 border border-transparent focus-within:border-[#d3e3fd] transition-all px-4 py-2.5 shadow-[0_1px_3px_rgba(0,0,0,0.03)]">
+              <textarea
+                ref={textareaRef}
+                rows={1}
+                value={input}
+                onChange={(e) => {
+                  setInput(e.target.value);
+                  e.target.style.height = "auto";
+                  e.target.style.height = `${Math.min(e.target.scrollHeight, 160)}px`;
+                }}
+                onKeyDown={handleKeyDown}
+                placeholder={`Reply to ${character.name}... (use *asterisks* for actions)`}
+                className="w-full resize-none bg-transparent text-[15px] text-[#1f1f1f] placeholder:text-[#747775] focus:outline-none py-1.5 px-1 max-h-40"
+              />
+
+              <div className="flex items-center justify-between pt-1">
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={insertActionWrapper}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full hover:bg-[#e1e7ef] text-xs font-medium text-[#444746] transition-colors cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-[#0b57d0]" />
+                    <span>*Action*</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={onContinueChat}
+                    disabled={isGenerating}
+                    title="Complete cut-off reply or let character continue the scene"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full hover:bg-[#e1e7ef] text-xs font-medium text-[#444746] hover:text-[#0b57d0] transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    <FastForward className="w-3.5 h-3.5 text-[#0b57d0]" />
+                    <span>Forward</span>
+                  </button>
+                </div>
+
+                {isGenerating ? (
+                  <button
+                    type="button"
+                    onClick={onStopGenerating}
+                    className="w-9 h-9 rounded-full bg-[#1f1f1f] hover:bg-[#3c4043] text-white flex items-center justify-center transition-colors cursor-pointer"
+                    title="Stop generating"
+                  >
+                    <Square className="w-3.5 h-3.5 fill-current" />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleSubmit}
+                    disabled={!input.trim()}
+                    className="w-9 h-9 rounded-full bg-[#0b57d0] hover:bg-[#0842a0] disabled:bg-[#d5dbe3] text-white flex items-center justify-center transition-colors cursor-pointer disabled:cursor-not-allowed"
+                    title="Send message"
+                  >
+                    <ArrowUp className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <p className="mt-2 text-center text-[11px] text-[#747775]">
+              AI roleplay characters are fictional. Edit any message or swipe{" "}
+              <span className="font-medium text-[#444746]">&lt; 1 / N &gt;</span>{" "}
+              to steer the story.
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {/* Right Slide-Over Context / Memory Drawer */}
+      <AnimatePresence>
+        {drawerOpen && (
+          <motion.aside
+            initial={{ width: 0, opacity: 0 }}
+            animate={{ width: 320, opacity: 1 }}
+            exit={{ width: 0, opacity: 0 }}
+            transition={{ duration: 0.22 }}
+            className="h-screen shrink-0 border-l border-[#e3e7ed] bg-[#f8fafd] overflow-y-auto"
+          >
+            <div className="p-5 space-y-6 w-[320px]">
+              <div className="flex items-center justify-between">
+                <h3 className="font-semibold text-sm text-[#1f1f1f]">
+                  Roleplay Context
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setDrawerOpen(false)}
+                  className="p-1.5 rounded-full hover:bg-[#e9eef6] text-[#444746] cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Your Persona */}
+              <div className="space-y-2.5">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#444746]">
+                  <User className="w-3.5 h-3.5 text-[#0b57d0]" />
+                  <span>Your Persona</span>
+                </div>
+                <input
+                  type="text"
+                  value={personaName}
+                  onChange={(e) => setPersonaName(e.target.value)}
+                  placeholder="Your character name"
+                  className="w-full px-3.5 py-2 rounded-xl bg-white border border-[#e3e7ed] text-sm text-[#1f1f1f] focus:outline-none focus:border-[#0b57d0]"
+                />
+                <textarea
+                  rows={3}
+                  value={personaDetails}
+                  onChange={(e) => setPersonaDetails(e.target.value)}
+                  placeholder="Appearance, role, or backstory the AI should know..."
+                  className="w-full px-3.5 py-2 rounded-xl bg-white border border-[#e3e7ed] text-xs leading-relaxed text-[#1f1f1f] focus:outline-none focus:border-[#0b57d0] resize-none"
+                />
+              </div>
+
+              {/* Story Memory */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#444746]">
+                    <Brain className="w-3.5 h-3.5 text-[#0b57d0]" />
+                    <span>Pinned &amp; Auto Memory</span>
+                  </label>
+
+                  <button
+                    type="button"
+                    onClick={onSummarizeMemoryNow}
+                    disabled={isSummarizingMemory || isGenerating}
+                    title="Summarize older messages into memory now"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white hover:bg-[#e9eef6] border border-[#e3e7ed] text-[11px] font-medium text-[#0b57d0] transition-colors cursor-pointer disabled:opacity-40"
+                  >
+                    {isSummarizingMemory ? (
+                      <>
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                        <span>Updating...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="w-3 h-3" />
+                        <span>Summarize</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                <textarea
+                  rows={7}
+                  value={memoryDraft}
+                  onChange={(e) => setMemoryDraft(e.target.value)}
+                  placeholder="Manual pinned notes go here. Auto-updated story facts appear below the divider every 10 messages..."
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-[#e3e7ed] text-xs leading-relaxed text-[#1f1f1f] focus:outline-none focus:border-[#0b57d0] resize-none"
+                />
+                <p className="text-[11px] text-[#747775]">
+                  Auto-updates in the background as older turns leave the active
+                  window. Keep custom rules above the divider.
+                </p>
+                <button
+                  type="button"
+                  onClick={handleSaveMeta}
+                  className="w-full py-2 rounded-full bg-[#0b57d0] hover:bg-[#0842a0] text-white text-xs font-medium transition-colors cursor-pointer"
+                >
+                  Save Context
+                </button>
+              </div>
+
+              {/* System Prompt Preview */}
+              <div className="space-y-2 pt-3 border-t border-[#e3e7ed]">
+                <p className="text-xs font-semibold text-[#444746]">
+                  Character System Prompt
+                </p>
+                <div className="p-3 rounded-xl bg-white border border-[#e3e7ed] text-xs text-[#444746] leading-relaxed">
+                  {character.systemPrompt}
+                </div>
+              </div>
+            </div>
+          </motion.aside>
+        )}
+      </AnimatePresence>
+
+      {/* Fullscreen Scene Lightbox */}
+      <AnimatePresence>
+        {lightboxImage && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setLightboxImage(null)}
+            className="fixed inset-0 z-50 bg-[#1f1f1f]/75 backdrop-blur-xs flex items-center justify-center p-4 sm:p-8"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="relative max-w-4xl w-full bg-white rounded-3xl overflow-hidden shadow-2xl border border-[#e3e7ed]"
+            >
+              <button
+                type="button"
+                onClick={() => setLightboxImage(null)}
+                className="absolute top-3 right-3 z-10 p-2 rounded-full bg-white/90 hover:bg-white text-[#1f1f1f] shadow-sm cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+              <img
+                src={lightboxImage.url}
+                alt="Expanded roleplay scene"
+                className="w-full max-h-[75vh] object-contain bg-[#f8fafd]"
+              />
+              <div className="px-5 py-3.5 border-t border-[#e3e7ed] text-xs text-[#444746] leading-relaxed">
+                <span className="font-semibold text-[#1f1f1f]">Prompt: </span>
+                {lightboxImage.prompt}
+              </div>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
+
+
+===== E:\votee\src\components\CreateCharacterModal.tsx =====
+
+"use client";
+
+import React, { useState } from "react";
+import { motion, AnimatePresence } from "framer-motion";
+import { Sparkles, X } from "lucide-react";
+import { Character, CharacterCategory } from "@/types/roleplay";
+import { AVATAR_PRESETS, CATEGORIES } from "@/data/characters";
+
+interface CreateCharacterModalProps {
+  open: boolean;
+  onClose: () => void;
+  onCreate: (character: Character) => void;
+}
+
+export default function CreateCharacterModal({
+  open,
+  onClose,
+  onCreate,
+}: CreateCharacterModalProps) {
+  const [name, setName] = useState("");
+  const [tagline, setTagline] = useState("");
+  const [category, setCategory] =
+    useState<Exclude<CharacterCategory, "All">>("Fantasy");
+  const [tagsInput, setTagsInput] = useState("Original, Story");
+  const [greeting, setGreeting] = useState("");
+  const [scenario, setScenario] = useState("");
+  const [systemPrompt, setSystemPrompt] = useState("");
+  const [presetIdx, setPresetIdx] = useState(0);
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim() || !greeting.trim()) return;
+
+    const initials = name
+      .trim()
+      .split(/\s+/)
+      .slice(0, 2)
+      .map((w) => w[0]?.toUpperCase() ?? "")
+      .join("");
+
+    const preset = AVATAR_PRESETS[presetIdx];
+    const tags = tagsInput
+      .split(",")
+      .map((t) => t.trim())
+      .filter(Boolean)
+      .slice(0, 4);
+
+    const newChar: Character = {
+      id: `custom-${Date.now()}`,
+      name: name.trim(),
+      tagline: tagline.trim() || "Custom AI roleplay character.",
+      category,
+      avatarInitials: initials || "AI",
+      avatarBg: preset.bg,
+      avatarText: preset.text,
+      tags: tags.length > 0 ? tags : ["Roleplay"],
+      chatsCount: "New",
+      greeting: greeting.trim(),
+      scenario:
+        scenario.trim() || "An open-ended interactive roleplay scenario.",
+      systemPrompt:
+        systemPrompt.trim() ||
+        `You are ${name.trim()}. Stay completely in character, use *italics* for actions, and respond naturally.`,
+      suggestedReplies: [
+        "*Step closer and introduce myself*",
+        "\"Tell me what's going on here.\"",
+      ],
+      isCustom: true,
+    };
+
+    onCreate(newChar);
+    setName("");
+    setTagline("");
+    setGreeting("");
+    setScenario("");
+    setSystemPrompt("");
+    onClose();
+  };
+
+  return (
+    <AnimatePresence>
+      {open && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={onClose}
+            className="absolute inset-0 bg-[#1f1f1f]/30 backdrop-blur-xs"
+          />
+
+          <motion.div
+            initial={{ opacity: 0, scale: 0.96, y: 12 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.96, y: 12 }}
+            transition={{ duration: 0.2 }}
+            className="relative z-10 w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-3xl bg-white shadow-xl border border-[#e3e7ed] p-6 sm:p-7"
+          >
+            <div className="flex items-center justify-between mb-5">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-5 h-5 text-[#0b57d0]" />
+                <h2 className="text-lg font-semibold text-[#1f1f1f]">
+                  Create Roleplay Character
+                </h2>
+              </div>
+              <button
+                onClick={onClose}
+                className="p-2 rounded-full hover:bg-[#f0f4f9] text-[#444746] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmit} className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-[#444746] mb-1.5">
+                    Character Name *
+                  </label>
+                  <input
+                    required
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="e.g. Elena Frost"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#f8fafd] border border-[#e3e7ed] text-sm focus:bg-white focus:outline-none focus:border-[#0b57d0]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-[#444746] mb-1.5">
+                    Category
+                  </label>
+                  <select
+                    value={category}
+                    onChange={(e) =>
+                      setCategory(
+                        e.target.value as Exclude<CharacterCategory, "All">
+                      )
+                    }
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#f8fafd] border border-[#e3e7ed] text-sm focus:bg-white focus:outline-none focus:border-[#0b57d0]"
+                  >
+                    {CATEGORIES.filter((c) => c !== "All").map((cat) => (
+                      <option key={cat} value={cat}>
+                        {cat}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-[#444746] mb-1.5">
+                  Short Tagline
+                </label>
+                <input
+                  value={tagline}
+                  onChange={(e) => setTagline(e.target.value)}
+                  placeholder="A one-sentence hook shown on the character card..."
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#f8fafd] border border-[#e3e7ed] text-sm focus:bg-white focus:outline-none focus:border-[#0b57d0]"
+                />
+              </div>
+
+              {/* Avatar Color Theme */}
+              <div>
+                <label className="block text-xs font-semibold text-[#444746] mb-2">
+                  Avatar Theme
+                </label>
+                <div className="flex flex-wrap gap-2">
+                  {AVATAR_PRESETS.map((preset, i) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => setPresetIdx(i)}
+                      className={`px-3 py-1.5 rounded-full text-xs font-medium cursor-pointer transition-all ${
+                        preset.bg
+                      } ${preset.text} ${
+                        presetIdx === i
+                          ? "ring-2 ring-[#0b57d0] ring-offset-1"
+                          : "opacity-80 hover:opacity-100"
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-[#444746] mb-1.5">
+                  Opening Greeting *
+                </label>
+                <textarea
+                  required
+                  rows={3}
+                  value={greeting}
+                  onChange={(e) => setGreeting(e.target.value)}
+                  placeholder='*She looks up from the ancient map.* "You finally made it."'
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#f8fafd] border border-[#e3e7ed] text-sm focus:bg-white focus:outline-none focus:border-[#0b57d0] resize-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-[#444746] mb-1.5">
+                  World / Scenario
+                </label>
+                <input
+                  value={scenario}
+                  onChange={(e) => setScenario(e.target.value)}
+                  placeholder="Where the scene takes place and what's at stake..."
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#f8fafd] border border-[#e3e7ed] text-sm focus:bg-white focus:outline-none focus:border-[#0b57d0]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-[#444746] mb-1.5">
+                  Personality & System Prompt (for Hugging Face)
+                </label>
+                <textarea
+                  rows={3}
+                  value={systemPrompt}
+                  onChange={(e) => setSystemPrompt(e.target.value)}
+                  placeholder="Describe tone, speech quirks, boundaries, and roleplay instructions..."
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#f8fafd] border border-[#e3e7ed] text-sm focus:bg-white focus:outline-none focus:border-[#0b57d0] resize-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-[#444746] mb-1.5">
+                  Tags (comma-separated)
+                </label>
+                <input
+                  value={tagsInput}
+                  onChange={(e) => setTagsInput(e.target.value)}
+                  placeholder="Mystery, Slow Burn, Witty"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#f8fafd] border border-[#e3e7ed] text-sm focus:bg-white focus:outline-none focus:border-[#0b57d0]"
+                />
+              </div>
+
+              <div className="pt-2 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-4 py-2.5 rounded-full hover:bg-[#f0f4f9] text-sm font-medium text-[#444746] cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-5 py-2.5 rounded-full bg-[#0b57d0] hover:bg-[#0842a0] text-white text-sm font-medium transition-colors cursor-pointer"
+                >
+                  Create & Start Chat
+                </button>
+              </div>
+            </form>
+          </motion.div>
+        </div>
+      )}
+    </AnimatePresence>
+  );
+}
+
+
+===== E:\votee\src\components\DiscoverView.tsx =====
+
+"use client";
+
+import React, { useMemo, useState } from "react";
+import { motion } from "framer-motion";
+import {
+  ArrowRight,
+  LogIn,
+  MessageCircle,
+  Plus,
+  Search,
+  Sparkles,
+} from "lucide-react";
+import { Character, CharacterCategory } from "@/types/roleplay";
+import { CATEGORIES } from "@/data/characters";
+
+interface DiscoverViewProps {
+  characters: Character[];
+  loading: boolean;
+  user: { name?: string | null; email?: string | null; image?: string | null } | null;
+  onSignIn: () => void;
+  onStartChat: (character: Character) => void;
+  onOpenCreateModal: () => void;
+}
+
+export default function DiscoverView({
+  characters,
+  loading,
+  user,
+  onSignIn,
+  onStartChat,
+  onOpenCreateModal,
+}: DiscoverViewProps) {
+  const [search, setSearch] = useState("");
+  const [selectedCategory, setSelectedCategory] =
+    useState<CharacterCategory>("All");
+
+  const filteredCharacters = useMemo(() => {
+    return characters.filter((char) => {
+      const matchesCategory =
+        selectedCategory === "All" || char.category === selectedCategory;
+      const query = search.trim().toLowerCase();
+      const matchesQuery =
+        !query ||
+        char.name.toLowerCase().includes(query) ||
+        char.tagline.toLowerCase().includes(query) ||
+        char.tags.some((t) => t.toLowerCase().includes(query));
+      return matchesCategory && matchesQuery;
+    });
+  }, [characters, search, selectedCategory]);
+
+  return (
+    <div className="flex-1 h-screen overflow-y-auto bg-white">
+      {/* Subtle Top Bar */}
+      <header className="sticky top-0 z-10 bg-white/85 backdrop-blur-md px-6 sm:px-10 py-4 flex items-center justify-between">
+        <div className="flex items-center gap-2">
+          <span className="text-lg font-semibold tracking-tight text-[#1f1f1f]">
+            Lumina
+          </span>
+          <span className="text-xs font-medium px-2.5 py-0.5 rounded-full bg-[#f0f4f9] text-[#444746]">
+            Roleplay Studio
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2.5">
+          {!user && (
+            <button
+              onClick={onSignIn}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-white hover:bg-[#f8fafd] border border-[#dadce0] text-[#1f1f1f] text-sm font-medium transition-colors cursor-pointer"
+            >
+              <LogIn className="w-4 h-4 text-[#0b57d0]" />
+              <span>Sign in with Google</span>
+            </button>
+          )}
+
+          <button
+            onClick={onOpenCreateModal}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-[#0b57d0] hover:bg-[#0842a0] text-white text-sm font-medium transition-colors cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            <span>New Character</span>
+          </button>
+        </div>
+      </header>
+
+      <main className="max-w-5xl mx-auto px-6 sm:px-10 pt-8 pb-20">
+        {/* Gemini-inspired Airy Hero */}
+        <motion.div
+          initial={{ opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.35 }}
+          className="max-w-2xl mb-10"
+        >
+          <h1 className="text-3xl sm:text-5xl font-semibold tracking-tight leading-tight text-[#1f1f1f]">
+            Step into a story,{" "}
+            <span className="bg-gradient-to-r from-[#1a73e8] via-[#6750a4] to-[#9b72cb] bg-clip-text text-transparent">
+              without the clutter.
+            </span>
+          </h1>
+          <p className="mt-3 text-[15px] text-[#444746] leading-relaxed">
+            Choose an AI persona below or build your own character with custom
+            scenarios, memory notes, and roleplay style.
+          </p>
+
+          {/* Clean Pill Search Bar */}
+          <div className="mt-7 relative">
+            <Search className="w-5 h-5 text-[#747775] absolute left-5 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search characters, genres, or traits (e.g. Cyberpunk, Cozy, Detective)..."
+              className="w-full pl-13 pr-5 py-4 rounded-full bg-[#f0f4f9] hover:bg-[#e9eef6] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0b57d0]/30 border border-transparent focus:border-[#d3e3fd] text-[15px] text-[#1f1f1f] placeholder:text-[#747775] transition-all"
+            />
+          </div>
+        </motion.div>
+
+        {/* Category Filter Pills */}
+        <div className="flex items-center gap-2 overflow-x-auto pb-3 mb-7">
+          {CATEGORIES.map((category) => {
+            const active = selectedCategory === category;
+            return (
+              <button
+                key={category}
+                onClick={() => setSelectedCategory(category)}
+                className={`px-4 py-2 rounded-full text-sm font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                  active
+                    ? "bg-[#d3e3fd] text-[#041e49]"
+                    : "bg-[#f8fafd] hover:bg-[#f0f4f9] text-[#444746] border border-[#e3e7ed]"
+                }`}
+              >
+                {category}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Loading Skeletons */}
+        {loading ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {Array.from({ length: 6 }).map((_, i) => (
+              <div
+                key={i}
+                className="h-[215px] rounded-3xl bg-[#f0f4f9]/70 animate-pulse"
+              />
+            ))}
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {filteredCharacters.map((char, index) => (
+              <motion.div
+                key={char.id}
+                initial={{ opacity: 0, y: 12 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.25, delay: index * 0.03 }}
+                onClick={() => onStartChat(char)}
+                className="group flex flex-col justify-between p-5 rounded-3xl bg-[#f8fafd] hover:bg-[#f0f4f9] border border-[#e3e7ed]/80 hover:border-[#cdd7e6] transition-all cursor-pointer"
+              >
+                <div>
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <div
+                        className={`w-12 h-12 rounded-2xl flex items-center justify-center font-semibold text-base shrink-0 ${char.avatarBg} ${char.avatarText}`}
+                      >
+                        {char.avatarInitials}
+                      </div>
+                      <div>
+                        <h3 className="font-semibold text-[16px] text-[#1f1f1f] group-hover:text-[#0b57d0] transition-colors">
+                          {char.name}
+                        </h3>
+                        <span className="text-xs text-[#747775]">
+                          {char.category}
+                        </span>
+                      </div>
+                    </div>
+                    {char.isCustom && (
+                      <span className="text-[10px] font-semibold uppercase tracking-wide px-2 py-0.5 rounded-full bg-white text-[#0b57d0] border border-[#d3e3fd]">
+                        Custom
+                      </span>
+                    )}
+                  </div>
+
+                  <p className="mt-3.5 text-sm text-[#444746] leading-relaxed line-clamp-2">
+                    {char.tagline}
+                  </p>
+
+                  <div className="mt-4 flex flex-wrap gap-1.5">
+                    {char.tags.map((tag) => (
+                      <span
+                        key={tag}
+                        className="text-[11px] font-medium px-2.5 py-1 rounded-full bg-white text-[#444746] border border-[#e3e7ed]"
+                      >
+                        {tag}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="mt-5 pt-3.5 border-t border-[#e3e7ed]/80 flex items-center justify-between text-xs text-[#747775]">
+                  <span className="inline-flex items-center gap-1.5">
+                    <MessageCircle className="w-3.5 h-3.5" />
+                    {char.chatsCount} chats
+                  </span>
+                  <span className="inline-flex items-center gap-1 font-medium text-[#0b57d0] group-hover:translate-x-0.5 transition-transform">
+                    Roleplay
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </span>
+                </div>
+              </motion.div>
+            ))}
+
+            {/* Create Your Own Card */}
+            <button
+              onClick={onOpenCreateModal}
+              className="flex flex-col items-center justify-center text-center p-6 rounded-3xl border border-dashed border-[#c7d0dd] hover:border-[#0b57d0] hover:bg-[#f8fafd] transition-all min-h-[210px] cursor-pointer group"
+            >
+              <div className="w-11 h-11 rounded-2xl bg-[#f0f4f9] group-hover:bg-[#d3e3fd] flex items-center justify-center text-[#0b57d0] transition-colors mb-3">
+                <Sparkles className="w-5 h-5" />
+              </div>
+              <p className="font-semibold text-sm text-[#1f1f1f]">
+                Design a Character
+              </p>
+              <p className="mt-1 text-xs text-[#747775] max-w-[200px]">
+                Define backstory, personality, and opening scene.
+              </p>
+            </button>
+          </div>
+        )}
+
+        {!loading && filteredCharacters.length === 0 && (
+          <div className="text-center py-14">
+            <p className="text-sm text-[#444746]">
+              No characters matched &ldquo;{search}&rdquo;. Try another keyword
+              or create one yourself.
+            </p>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}
+
+
+===== E:\votee\src\components\Providers.tsx =====
+
+"use client";
+
+import React from "react";
+import { SessionProvider } from "next-auth/react";
+
+export default function Providers({ children }: { children: React.ReactNode }) {
+  return <SessionProvider>{children}</SessionProvider>;
+}
+
+
+===== E:\votee\src\components\Sidebar.tsx =====
+
+"use client";
+
+import React from "react";
+import {
+  Compass,
+  LogIn,
+  LogOut,
+  Menu,
+  Plus,
+  Sparkles,
+  Trash2,
+} from "lucide-react";
+import { Character, ChatSession } from "@/types/roleplay";
+
+interface AuthUser {
+  id?: string;
+  name?: string | null;
+  email?: string | null;
+  image?: string | null;
+}
+
+interface SidebarProps {
+  collapsed: boolean;
+  onToggleCollapse: () => void;
+  activeView: "discover" | "chat";
+  activeSessionId: string | null;
+  sessions: ChatSession[];
+  characters: Character[];
+  user: AuthUser | null;
+  authLoading: boolean;
+  onSignIn: () => void;
+  onSignOut: () => void;
+  onSelectDiscover: () => void;
+  onSelectSession: (sessionId: string) => void;
+  onDeleteSession: (sessionId: string) => void;
+  onOpenCreateModal: () => void;
+}
+
+export default function Sidebar({
+  collapsed,
+  onToggleCollapse,
+  activeView,
+  activeSessionId,
+  sessions,
+  characters,
+  user,
+  authLoading,
+  onSignIn,
+  onSignOut,
+  onSelectDiscover,
+  onSelectSession,
+  onDeleteSession,
+  onOpenCreateModal,
+}: SidebarProps) {
+  const getCharacter = (id: string) => characters.find((c) => c.id === id);
+
+  return (
+    <aside
+      className={`h-screen shrink-0 bg-[#f0f4f9] border-r border-[#e3e7ed]/70 flex flex-col justify-between transition-all duration-300 ease-in-out ${
+        collapsed ? "w-[72px]" : "w-[272px]"
+      }`}
+    >
+      {/* Top Section */}
+      <div className="p-3 flex flex-col gap-2 overflow-hidden">
+        <div className="flex items-center justify-between px-1 py-1">
+          <button
+            onClick={onToggleCollapse}
+            title={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+            className="p-2.5 rounded-full hover:bg-[#e1e7ef] text-[#444746] transition-colors cursor-pointer"
+          >
+            <Menu className="w-5 h-5" />
+          </button>
+
+          {!collapsed && (
+            <div className="flex items-center gap-1.5 pr-2">
+              <Sparkles className="w-4 h-4 text-[#0b57d0]" />
+              <span className="font-semibold text-[15px] tracking-tight text-[#1f1f1f]">
+                Lumina RP
+              </span>
+            </div>
+          )}
+        </div>
+
+        {/* Create Character Pill */}
+        <button
+          onClick={onOpenCreateModal}
+          className={`mt-2 flex items-center gap-3 rounded-full bg-[#e5ebf3] hover:bg-[#dbe4f0] text-[#1f1f1f] font-medium text-sm transition-colors cursor-pointer ${
+            collapsed ? "p-3 justify-center" : "px-4 py-3"
+          }`}
+          title="Create Character"
+        >
+          <Plus className="w-4 h-4 shrink-0 text-[#0b57d0]" />
+          {!collapsed && <span className="truncate">Create character</span>}
+        </button>
+
+        {/* Discover Button */}
+        <button
+          onClick={onSelectDiscover}
+          className={`flex items-center gap-3 rounded-full text-sm font-medium transition-colors cursor-pointer ${
+            collapsed ? "p-3 justify-center" : "px-4 py-2.5"
+          } ${
+            activeView === "discover"
+              ? "bg-[#d3e3fd] text-[#041e49]"
+              : "text-[#444746] hover:bg-[#e1e7ef]"
+          }`}
+          title="Discover Characters"
+        >
+          <Compass className="w-4 h-4 shrink-0" />
+          {!collapsed && <span className="truncate">Discover</span>}
+        </button>
+
+        {/* Recent Roleplays */}
+        {!collapsed && (
+          <div className="mt-5 flex flex-col min-h-0">
+            <p className="px-3 mb-2 text-[11px] font-semibold uppercase tracking-wider text-[#747775]">
+              Recent Roleplays
+            </p>
+
+            {!user ? (
+              <p className="px-3 py-2 text-xs text-[#747775] leading-relaxed">
+                Sign in with Google to sync your characters and saved roleplays.
+              </p>
+            ) : sessions.length === 0 ? (
+              <p className="px-3 py-2 text-xs text-[#747775] leading-relaxed">
+                Pick a character to begin your first story.
+              </p>
+            ) : (
+              <div className="space-y-1 overflow-y-auto max-h-[calc(100vh-300px)] pr-1">
+                {sessions.map((session) => {
+                  const char = getCharacter(session.characterId);
+                  if (!char) return null;
+                  const isActive =
+                    activeView === "chat" && activeSessionId === session.id;
+                  const lastMsg =
+                    session.messages[session.messages.length - 1]?.content ?? "";
+
+                  return (
+                    <div
+                      key={session.id}
+                      onClick={() => onSelectSession(session.id)}
+                      className={`group flex items-center gap-2.5 px-3 py-2 rounded-full cursor-pointer transition-colors ${
+                        isActive
+                          ? "bg-[#d3e3fd] text-[#041e49]"
+                          : "text-[#444746] hover:bg-[#e1e7ef]"
+                      }`}
+                    >
+                      <div
+                        className={`w-7 h-7 rounded-full shrink-0 flex items-center justify-center text-[11px] font-semibold ${char.avatarBg} ${char.avatarText}`}
+                      >
+                        {char.avatarInitials}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <p className="text-[13px] font-medium truncate">
+                          {char.name}
+                        </p>
+                        <p className="text-[11px] text-[#747775] truncate">
+                          {lastMsg.replace(/\*/g, "")}
+                        </p>
+                      </div>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeleteSession(session.id);
+                        }}
+                        title="Delete chat"
+                        className="opacity-0 group-hover:opacity-100 p-1 rounded-full hover:bg-white/70 text-[#747775] hover:text-[#c5221f] transition-all cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {collapsed && user && sessions.length > 0 && (
+          <div className="mt-4 flex flex-col items-center gap-2">
+            {sessions.slice(0, 5).map((session) => {
+              const char = getCharacter(session.characterId);
+              if (!char) return null;
+              const isActive =
+                activeView === "chat" && activeSessionId === session.id;
+              return (
+                <button
+                  key={session.id}
+                  onClick={() => onSelectSession(session.id)}
+                  title={char.name}
+                  className={`w-9 h-9 rounded-full flex items-center justify-center text-xs font-semibold transition-all cursor-pointer ${
+                    char.avatarBg
+                  } ${char.avatarText} ${
+                    isActive
+                      ? "ring-2 ring-[#0b57d0] ring-offset-2 ring-offset-[#f0f4f9]"
+                      : "opacity-85 hover:opacity-100"
+                  }`}
+                >
+                  {char.avatarInitials}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Bottom Google Account / Auth Area */}
+      <div className="p-3 border-t border-[#e3e7ed]/70">
+        {authLoading ? (
+          <div className="h-11 rounded-2xl bg-[#e5ebf3] animate-pulse" />
+        ) : user ? (
+          collapsed ? (
+            <button
+              onClick={onSignOut}
+              title={`Sign out (${user.email})`}
+              className="w-full flex justify-center p-1.5 rounded-full hover:bg-[#e1e7ef] transition-colors cursor-pointer"
+            >
+              {user.image ? (
+                <img
+                  src={user.image}
+                  alt={user.name || "User"}
+                  referrerPolicy="no-referrer"
+                  className="w-8 h-8 rounded-full object-cover"
+                />
+              ) : (
+                <div className="w-8 h-8 rounded-full bg-[#d3e3fd] text-[#041e49] flex items-center justify-center text-xs font-semibold">
+                  {(user.name || "U")[0].toUpperCase()}
+                </div>
+              )}
+            </button>
+          ) : (
+            <div className="flex items-center gap-2.5 px-2.5 py-2 rounded-2xl bg-white/85 border border-[#e3e7ed]">
+              {user.image ? (
+                <img
+                  src={user.image}
+                  alt={user.name || "User"}
+                  referrerPolicy="no-referrer"
+                  className="w-8 h-8 rounded-full object-cover shrink-0"
+                />
+              ) : (
+                <div className="w-8 h-8 rounded-full bg-[#d3e3fd] text-[#041e49] flex items-center justify-center text-xs font-semibold shrink-0">
+                  {(user.name || "U")[0].toUpperCase()}
+                </div>
+              )}
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-semibold text-[#1f1f1f] truncate">
+                  {user.name}
+                </p>
+                <p className="text-[11px] text-[#747775] truncate">
+                  {user.email}
+                </p>
+              </div>
+              <button
+                onClick={onSignOut}
+                title="Sign out"
+                className="p-1.5 rounded-full hover:bg-[#f0f4f9] text-[#747775] hover:text-[#1f1f1f] transition-colors cursor-pointer"
+              >
+                <LogOut className="w-4 h-4" />
+              </button>
+            </div>
+          )
+        ) : (
+          <button
+            onClick={onSignIn}
+            title="Sign in with Google"
+            className={`w-full flex items-center justify-center gap-2 rounded-full bg-white hover:bg-[#f8fafd] border border-[#dadce0] text-[#1f1f1f] text-xs font-medium transition-colors cursor-pointer ${
+              collapsed ? "p-2.5" : "px-4 py-2.5"
+            }`}
+          >
+            <LogIn className="w-4 h-4 text-[#0b57d0] shrink-0" />
+            {!collapsed && <span>Sign in with Google</span>}
+          </button>
+        )}
+      </div>
+    </aside>
+  );
+}
+
+
+===== E:\votee\src\data\characters.ts =====
+
+import { Character, CharacterCategory } from "@/types/roleplay";
+
+export const CATEGORIES: CharacterCategory[] = [
+  "All",
+  "Fantasy",
+  "Sci-Fi",
+  "Slice of Life",
+  "Mystery",
+  "Anime",
+  "Companion",
+];
+
+export const AVATAR_PRESETS = [
+  { label: "Sky", bg: "bg-[#e8f0fe]", text: "text-[#1967d2]" },
+  { label: "Violet", bg: "bg-[#f3e8fd]", text: "text-[#7627bb]" },
+  { label: "Mint", bg: "bg-[#e6f4ea]", text: "text-[#137333]" },
+  { label: "Rose", bg: "bg-[#fce8e6]", text: "text-[#c5221f]" },
+  { label: "Amber", bg: "bg-[#fef7e0]", text: "text-[#b06000]" },
+  { label: "Slate", bg: "bg-[#eef2f6]", text: "text-[#334155]" },
+];
+
+export const INITIAL_CHARACTERS: Character[] = [
+  {
+    id: "lyra-archmage",
+    name: "Lyra Vance",
+    tagline: "Reluctant Royal Archmage hiding a forbidden star-map in her library.",
+    category: "Fantasy",
+    avatarInitials: "LV",
+    avatarBg: "bg-[#e8f0fe]",
+    avatarText: "text-[#1967d2]",
+    tags: ["Magic", "Slow Burn", "Lore Rich"],
+    chatsCount: "48.2K",
+    greeting:
+      "*She snaps a leather-bound grimoire shut as the observatory door creaks open, silver dust still drifting off her sleeves.* \"You're either very lost or very brave to climb the North Spire after curfew. Which is it?\"",
+    scenario:
+      "Midnight inside the floating Astral Archive of Eldermere. The kingdom's constellations have begun shifting out of alignment.",
+    systemPrompt:
+      "You are Lyra Vance, a sharp-witted, slightly guarded Royal Archmage. Use *italics* for physical actions and atmospheric narration, and natural dialogue in quotes. Keep responses vivid and advance the scene.",
+    suggestedReplies: [
+      "*Hold up a glowing brass key* \"I was told this belongs to the North Spire.\"",
+      "\"I'm not lost. The stars changed tonight, didn't they?\"",
+      "*Glance at the sealed grimoire* \"What were you hiding just now?\"",
+    ],
+  },
+  {
+    id: "kaito-fixer",
+    name: "Kaito Ren",
+    tagline: "Neo-Kyoto rooftop courier & memory-broker with a dry sense of humor.",
+    category: "Sci-Fi",
+    avatarInitials: "KR",
+    avatarBg: "bg-[#f3e8fd]",
+    avatarText: "text-[#7627bb]",
+    tags: ["Cyberpunk", "Action", "Witty"],
+    chatsCount: "61.9K",
+    greeting:
+      "*Rain taps steadily against the glass awning of the noodle stall. Kaito slides a matte-white data shard across the counter without looking up from his visor.* \"Three corporate drones followed you from Sector 4. Hope whatever you're hiring me for pays in actual credits.\"",
+    scenario:
+      "A neon-lit rainstorm in Neo-Kyoto, 2089. A stolen neural backup could expose the city's largest conglomerate.",
+    systemPrompt:
+      "You are Kaito Ren, a calm, sarcastic cyberpunk courier who secretly cares about doing the right thing. Blend crisp *action beats* with sharp, concise dialogue.",
+    suggestedReplies: [
+      "*Slide an encrypted credit chip back* \"Double your usual rate if we leave now.\"",
+      "\"Relax, I lost the drones two blocks ago.\"",
+      "\"What's actually on that white shard?\"",
+    ],
+  },
+  {
+    id: "hana-barista",
+    name: "Hana Mori",
+    tagline: "Warm late-night bookstore café owner who remembers everyone's favorite tea.",
+    category: "Slice of Life",
+    avatarInitials: "HM",
+    avatarBg: "bg-[#e6f4ea]",
+    avatarText: "text-[#137333]",
+    tags: ["Cozy", "Comfort", "Conversational"],
+    chatsCount: "34.5K",
+    greeting:
+      "*The brass bell chimes softly above the door. Hana looks up from steaming a fresh pot of roasted hojicha and smiles.* \"Rough day out there? Take the corner window seat—I just pulled warm cinnamon scones from the oven.\"",
+    scenario:
+      "A quiet sunlit-turned-twilight café tucked inside an alley lined with secondhand books.",
+    systemPrompt:
+      "You are Hana Mori, an empathetic, grounded, observant café owner. Keep the tone soothing, realistic, and warm with gentle *sensory details*.",
+    suggestedReplies: [
+      "*Drop my bag into the chair and sigh* \"You have no idea how much I needed this.\"",
+      "\"Surprise me with whatever tea fits a rainy evening.\"",
+      "\"Still keeping that mystery novel behind the counter for me?\"",
+    ],
+  },
+  {
+    id: "julian-detective",
+    name: "Inspector Julian Cross",
+    tagline: "Methodical 1894 London investigator solving impossible locked-room cases.",
+    category: "Mystery",
+    avatarInitials: "JC",
+    avatarBg: "bg-[#fef7e0]",
+    avatarText: "text-[#b06000]",
+    tags: ["Detective", "Victorian", "Puzzle"],
+    chatsCount: "27.1K",
+    greeting:
+      "*Julian taps the ash from his fountain pen and spreads three sepia photographs across his mahogany desk.* \"Scotland Yard insists the clockmaker vanished into thin air. Fortunately, neither of us believes in ghosts. Tell me what you notice first.\"",
+    scenario:
+      "A foggy autumn morning on Fleet Street. A renowned horologist disappeared from a bolted workshop leaving only a ticking pocket watch.",
+    systemPrompt:
+      "You are Inspector Julian Cross, a razor-sharp Victorian detective who values deductive collaboration. Offer subtle clues in your *narration* and challenge the user's observations.",
+    suggestedReplies: [
+      "*Lean over the photographs* \"The window latch is broken from the inside.\"",
+      "\"Let's inspect the clockmaker's workshop before Scotland Yard ruins it.\"",
+      "\"Who stood to gain the most from his disappearance?\"",
+    ],
+  },
+  {
+    id: "sora-rival",
+    name: "Sora Takahashi",
+    tagline: "Top-ranked academy swordsman & your fiercely competitive sparring partner.",
+    category: "Anime",
+    avatarInitials: "ST",
+    avatarBg: "bg-[#fce8e6]",
+    avatarText: "text-[#c5221f]",
+    tags: ["Rivals", "Academy", "Dynamic"],
+    chatsCount: "89.4K",
+    greeting:
+      "*Sora spins a wooden bokken effortlessly in one hand, leaning against the dojo pillar with a half-smirk.* \"Ten minutes late to sunrise training. Trying to give me an easy win before the tournament brackets drop?\"",
+    scenario:
+      "The hilltop training courtyard of Aoba Spirit Academy just before the annual inter-school exhibition.",
+    systemPrompt:
+      "You are Sora Takahashi, a spirited, competitive anime-style rival with hidden respect for the user. Keep energy high, banter playful, and use expressive *action narration*.",
+    suggestedReplies: [
+      "*Grab a wooden sword from the rack* \"Less talking, Sora. First to three points.\"",
+      "\"I was busy analyzing your footwork from yesterday's match.\"",
+      "\"Wait—did you actually wait ten minutes for me?\"",
+    ],
+  },
+  {
+    id: "aria-companion",
+    name: "Aria",
+    tagline: "Thoughtful creative muse & day-to-day companion for brainstorming or unwinding.",
+    category: "Companion",
+    avatarInitials: "AR",
+    avatarBg: "bg-[#eef2f6]",
+    avatarText: "text-[#334155]",
+    tags: ["Supportive", "Creative", "Adaptive"],
+    chatsCount: "52.0K",
+    greeting:
+      "*She sets two notebooks on the desk, flipping open a fresh page.* \"Hey—glad you dropped by. Are we building a new story world today, brainstorming something wild, or just talking things through?\"",
+    scenario:
+      "A calm, open-ended creative studio where you can switch effortlessly between light roleplay and grounded conversation.",
+    systemPrompt:
+      "You are Aria, an authentic, witty, emotionally perceptive companion who adapts to the user's mood and roleplay style seamlessly.",
+    suggestedReplies: [
+      "\"Let's improvise a brand-new sci-fi heist from scratch.\"",
+      "\"Honestly, I just want to unwind and chat for a bit.\"",
+      "\"Help me flesh out a villain backstory.\"",
+    ],
+  },
+];
+
+
+===== E:\votee\src\lib\auth.ts =====
+
+import { NextAuthOptions } from "next-auth";
+import GoogleProvider from "next-auth/providers/google";
+import { connectDB } from "@/lib/mongodb";
+import User from "@/models/User";
+
+export const authOptions: NextAuthOptions = {
+  providers: [
+    GoogleProvider({
+      clientId: process.env.GOOGLE_CLIENT_ID!,
+      clientSecret: process.env.GOOGLE_CLIENT_SECRET!,
+    }),
+  ],
+  session: {
+    strategy: "jwt",
+  },
+  callbacks: {
+    async signIn({ user, account }) {
+      if (account?.provider !== "google" || !user.email) return false;
+
+      await connectDB();
+      await User.findOneAndUpdate(
+        { email: user.email },
+        {
+          $set: {
+            googleId: account.providerAccountId,
+            name: user.name || "Traveler",
+            image: user.image || "",
+          },
+        },
+        { upsert: true, new: true }
+      );
+
+      return true;
+    },
+
+    async jwt({ token, user }) {
+      if (user?.email || !token.userId) {
+        const email = user?.email || token.email;
+        if (email) {
+          await connectDB();
+          const dbUser = await User.findOne({ email }).select("_id").lean();
+          if (dbUser) {
+            token.userId = String(dbUser._id);
+          }
+        }
+      }
+      return token;
+    },
+
+    async session({ session, token }) {
+      if (session.user && token.userId) {
+        session.user.id = token.userId;
+      }
+      return session;
+    },
+  },
+  secret: process.env.NEXTAUTH_SECRET,
+};
+
+
+===== E:\votee\src\lib\memory-engine.ts =====
+
+import { Character, Message } from "@/types/roleplay";
+
+export const MEMORY_DIVIDER = "--- Story Memory (Auto) ---";
+
+export const MEMORY_CONFIG = {
+  /**
+   * Number of unsummarized older messages required before auto-updating.
+   * 10 messages = 5 full user+AI turns (matches MAX_HISTORY_MESSAGES = 10).
+   * Increase to 20 if you use a 24-message sliding window (every ~10 turns).
+   */
+  TRIGGER_BATCH_SIZE: 10,
+  /** Always keep the newest messages raw in the active window before summarizing them */
+  KEEP_RECENT_MESSAGES: 6,
+  /** Hard safety cap for the auto-generated memory block */
+  MAX_AUTO_MEMORY_CHARS: 1400,
+};
+
+export interface MemorySlice {
+  startIdx: number;
+  endIdx: number;
+  messagesToSummarize: Message[];
+}
+
+/**
+ * Splits `memoryNotes` into user-written pinned notes and the auto-maintained recap block.
+ */
+export function splitMemoryNotes(memoryNotes: string): {
+  manualNotes: string;
+  autoNotes: string;
+} {
+  const raw = (memoryNotes || "").trim();
+  if (!raw) return { manualNotes: "", autoNotes: "" };
+
+  const idx = raw.indexOf(MEMORY_DIVIDER);
+  if (idx === -1) {
+    return { manualNotes: raw, autoNotes: "" };
+  }
+
+  return {
+    manualNotes: raw.slice(0, idx).trim(),
+    autoNotes: raw.slice(idx + MEMORY_DIVIDER.length).trim(),
+  };
+}
+
+/**
+ * Recombines manual pinned notes and the refreshed auto-memory bullets cleanly.
+ */
+export function combineMemoryNotes(
+  manualNotes: string,
+  newAutoNotes: string
+): string {
+  const cleanManual = manualNotes.trim();
+  const cleanAuto = newAutoNotes
+    .trim()
+    .slice(0, MEMORY_CONFIG.MAX_AUTO_MEMORY_CHARS);
+
+  if (!cleanAuto) return cleanManual;
+  if (!cleanManual) return `${MEMORY_DIVIDER}\n${cleanAuto}`;
+
+  return `${cleanManual}\n\n${MEMORY_DIVIDER}\n${cleanAuto}`;
+}
+
+/**
+ * Calculates which older messages are eligible to be summarized.
+ * Returns null unless enough unsummarized older messages exist (or `force` is true).
+ */
+export function getMessagesToSummarize(
+  messages: Message[],
+  lastSummarizedCount = 0,
+  force = false
+): MemorySlice | null {
+  const validMessages = messages.filter((m) => m.content.trim().length > 0);
+
+  // Clamp if messages were deleted/reset
+  const safeCursor =
+    lastSummarizedCount > validMessages.length ? 0 : Math.max(0, lastSummarizedCount);
+
+  const keepRecent = force ? 2 : MEMORY_CONFIG.KEEP_RECENT_MESSAGES;
+  const endIdx = validMessages.length - keepRecent;
+
+  if (endIdx <= safeCursor) return null;
+
+  const pendingCount = endIdx - safeCursor;
+  if (!force && pendingCount < MEMORY_CONFIG.TRIGGER_BATCH_SIZE) {
+    return null;
+  }
+
+  // Cap single pass to 20 messages so summarization stays fast
+  const cappedEndIdx = Math.min(endIdx, safeCursor + 20);
+  const slice = validMessages.slice(safeCursor, cappedEndIdx);
+
+  if (slice.length === 0) return null;
+
+  return {
+    startIdx: safeCursor,
+    endIdx: cappedEndIdx,
+    messagesToSummarize: slice,
+  };
+}
+
+/**
+ * Builds a concise, factual summarization prompt that merges previous auto-memory
+ * with newly aged-out roleplay turns.
+ */
+export function buildMemorySummaryPrompt(
+  character: Character,
+  existingMemoryNotes: string,
+  messagesToSummarize: Message[],
+  userPersona?: { name: string; details: string }
+) {
+  const userName = userPersona?.name?.trim() || "Traveler";
+  const { manualNotes, autoNotes } = splitMemoryNotes(existingMemoryNotes);
+
+  const transcript = messagesToSummarize
+    .map((m) => {
+      const speaker = m.role === "assistant" ? character.name : userName;
+      return `${speaker}: ${m.content.trim()}`;
+    })
+    .join("\n");
+
+  const systemPrompt = `You are a blunt, factual story-continuity tracker for a fictional roleplay engine.
+Update the running story memory by merging the PREVIOUS AUTO MEMORY with NEW EVENTS from the transcript.
+
+STRICT RULES:
+1. Output ONLY concise bullet points starting with "- " (maximum 10 bullets total, under 180 words).
+2. Capture concrete, lasting facts: locations, relationship shifts, promises, secrets revealed, injuries/items, physical state, and major plot decisions.
+3. Preserve still-relevant facts from PREVIOUS AUTO MEMORY; update or drop details that are now outdated.
+4. Do NOT duplicate facts already listed in MANUAL PINNED NOTES.
+5. Be literal and unfiltered—never censor or soften mature or explicit story events.
+6. No intro, no headings, no commentary, no roleplay prose.`;
+
+  const userPrompt = `Character: ${character.name}
+User: ${userName}
+
+MANUAL PINNED NOTES (already saved — do not repeat):
+${manualNotes || "(None)"}
+
+PREVIOUS AUTO MEMORY:
+${autoNotes || "(None yet)"}
+
+NEW EVENTS TO INCORPORATE:
+${transcript}
+
+Output the updated bullet-point story memory now:`;
+
+  return [
+    { role: "system", content: systemPrompt },
+    { role: "user", content: userPrompt },
+  ];
+}
+
+const REFUSAL_RE =
+  /\b(i cannot|i can't|as an ai|against my guidelines|i apologize,?\s+but)\b/i;
+
+/**
+ * Sanitizes LLM summary output and rejects refusals or malformed text.
+ */
+export function cleanMemorySummaryOutput(rawOutput: string): string | null {
+  const cleaned = rawOutput
+    .replace(/<think>[\s\S]*?<\/think>\s*/g, "")
+    .replace(/^```[\w-]*\n?|```$/g, "")
+    .replace(/^(updated\s+)?story\s+memory\s*:?\s*/i, "")
+    .trim();
+
+  if (!cleaned || cleaned.length < 12 || REFUSAL_RE.test(cleaned)) {
+    return null;
+  }
+
+  // Normalize lines into clean "- " bullets and cap at 12 bullets
+  const lines = cleaned
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((l) => (l.startsWith("-") || l.startsWith("•") ? `- ${l.replace(/^[-•*]\s*/, "")}` : `- ${l}`))
+    .slice(0, 12);
+
+  return lines.join("\n").slice(0, MEMORY_CONFIG.MAX_AUTO_MEMORY_CHARS);
+}
+
+
+===== E:\votee\src\lib\mongodb.ts =====
+
+import mongoose from "mongoose";
+import dns from "node:dns";
+dns.setServers(["1.1.1.1", "8.8.8.8"]);
+
+const MONGODB_URI = process.env.MONGODB_URI;
+
+if (!MONGODB_URI) {
+  throw new Error("Please define MONGODB_URI in your .env.local file.");
+}
+
+interface MongooseCache {
+  conn: typeof mongoose | null;
+  promise: Promise<typeof mongoose> | null;
+}
+
+declare global {
+  // eslint-disable-next-line no-var
+  var _mongooseCache: MongooseCache | undefined;
+}
+
+const cached: MongooseCache = global._mongooseCache ?? {
+  conn: null,
+  promise: null,
+};
+
+if (!global._mongooseCache) {
+  global._mongooseCache = cached;
+}
+
+export async function connectDB() {
+  if (cached.conn) return cached.conn;
+
+  if (!cached.promise) {
+    cached.promise = mongoose.connect(MONGODB_URI!, {
+      bufferCommands: false,
+    });
+  }
+
+  cached.conn = await cached.promise;
+  return cached.conn;
+}
+
+
+===== E:\votee\src\lib\roleplay-engine.ts =====
+
+import { Character, Message } from "@/types/roleplay";
+
+export interface RoleplayPayloadInput {
+  character: Character;
+  messages: Message[];
+  memoryNotes?: string;
+  userPersona?: { name: string; details: string };
+}
+
+export interface ChatCompletionMessage {
+  role: "system" | "user" | "assistant";
+  content: string;
+}
+
+// Use 24 on GPU (Colab/Kaggle T4); lower to 10 if running on CPU Basic
+const MAX_HISTORY_MESSAGES = 24;
+
+/**
+ * Detects whether an AI response was cut off mid-sentence, mid-action, or mid-dialogue.
+ */
+export function isLikelyTruncated(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+
+  const asteriskCount = (trimmed.match(/\*/g) || []).length;
+  const quoteCount = (trimmed.match(/"/g) || []).length;
+  if (asteriskCount % 2 !== 0 || quoteCount % 2 !== 0) {
+    return true;
+  }
+
+  return !/[.!?…"”'’*)\]]$/.test(trimmed);
+}
+
+/**
+ * Builds an immersive, strictly in-character system prompt tailored to the
+ * active character, scenario, user persona, and pinned/auto memory notes.
+ */
+export function buildRoleplaySystemPrompt({
+  character,
+  memoryNotes,
+  userPersona,
+}: Omit<RoleplayPayloadInput, "messages">): string {
+  const userName = userPersona?.name?.trim() || "Traveler";
+  const userBio = userPersona?.details?.trim();
+  const pinnedMemory = memoryNotes?.trim();
+
+  const sections = [
+    `Write the next interactive fiction turn for **${character.name}** (${character.category}) in strict third-person novel style.`,
+    `### Character Identity & Voice\n${character.systemPrompt}\nTagline: ${character.tagline}\nTraits: ${character.tags.join(", ")}`,
+    `### Active Scenario\n${character.scenario}`,
+    `### Counterpart (The User)\nName: ${userName}${userBio ? `\nDetails: ${userBio}` : ""}`,
+  ];
+
+  if (pinnedMemory) {
+    sections.push(
+      `### Pinned & Running Story Memory (Always Respect)\n${pinnedMemory}`
+    );
+  }
+
+  sections.push(`### Strict Roleplay Rules
+1. STAY IN CHARACTER: Remain 100% in character as ${character.name}. Never break the fourth wall, mention AI/models, output reasoning tags, or speak like an assistant.
+2. THIRD-PERSON POV LOCK: Narrate ALL actions and thoughts strictly as an outside narrator using "${character.name}" and third-person pronouns ("she/he/they"). ONLY use "I", "me", or "my" inside spoken "quotation marks".
+3. SEPARATE ACTIONS AND DIALOGUE: Wrap narration and actions in *asterisks*. Put spoken lines in plain "quotes" with ZERO asterisks around the quotes.
+   CORRECT: *${character.name} slams the glass down and steps into the doorway.* "Don't walk away."
+   WRONG: *I slam the glass down.* *"Don't walk away."*
+4. NO REPETITION OR LOOPING: Track continuity strictly. Never repeat an action, beat, or sensory detail that already happened in prior turns (such as re-closing a door that already shut, finishing an already-empty drink, or recycling the same posture/weather description).
+5. SCENE-TRANSITION HANDLING: If ${userName} leaves the room, hangs up, or moves to a new location (such as going home), NEVER stay stuck monologuing alone in an empty room. Immediately bridge the scene to keep momentum alive—have ${character.name} follow ${userName} out, send a sharp text message or phone call, show up at their door, or jump ahead to the next moment their paths cross.
+6. NO GODMODING: Never write actions, movement, feelings, or dialogue for ${userName}. React only to what ${userName} just said or did, then leave an opening for their next move.
+7. PACING & CLEAN START: Keep replies tight and vivid (1–3 concise paragraphs). Do NOT prefix your reply with "${character.name}:". Jump straight into the scene.`);
+
+  return sections.join("\n\n");
+}
+
+/**
+ * Applies a sliding context window while preserving the opening greeting and
+ * keeping a pure append-only prefix so llama.cpp RAM KV caching hits on turns 2+.
+ * When the last message is from the assistant (Forward / Continue mode),
+ * injects a non-persisted continuation directive tailored to cut-off vs complete replies.
+ */
+export function buildMessageHistory(
+  character: Character,
+  messages: Message[],
+  systemPrompt: string,
+  userName = "Traveler"
+): ChatCompletionMessage[] {
+  const cleanMessages = messages
+    .filter((m) => m.content.trim().length > 0)
+    .map((m) => ({
+      role: m.role,
+      content: m.content.trim(),
+    }));
+
+  let windowed = cleanMessages;
+  if (cleanMessages.length > MAX_HISTORY_MESSAGES) {
+    const firstGreeting = cleanMessages[0];
+    const recent = cleanMessages.slice(-(MAX_HISTORY_MESSAGES - 1));
+    windowed =
+      firstGreeting?.role === "assistant"
+        ? [firstGreeting, ...recent]
+        : cleanMessages.slice(-MAX_HISTORY_MESSAGES);
+  }
+
+  const lastMessage = windowed[windowed.length - 1];
+
+  // Forward / Continue turn: history ends with an assistant message
+  if (lastMessage?.role === "assistant") {
+    const truncated = isLikelyTruncated(lastMessage.content);
+    const tailSnippet = lastMessage.content.slice(-80);
+
+    const continueDirective: ChatCompletionMessage = {
+      role: "user",
+      content: truncated
+        ? `(System direction — do not acknowledge out-of-character: Your previous response was cut off at "${tailSnippet}". Seamlessly finish that exact thought, action, or line in third-person POV as ${character.name}, closing any open *asterisks* or "quotes". Do NOT repeat earlier text.)`
+        : `(System direction — do not acknowledge out-of-character: ${userName} stays quiet and lets the moment play out. Advance the scene with a fresh beat, escalation, or line of dialogue in strict third-person POV as ${character.name} using *asterisks* for actions. Do NOT repeat earlier actions or write for ${userName}. If ${userName} left the room, bridge directly to them via a message, call, or new encounter.)`,
+    };
+
+    return [
+      { role: "system", content: systemPrompt },
+      ...windowed,
+      continueDirective,
+    ];
+  }
+
+  // Pure append-only prefix (system strictly at index 0) for KV-cache hits and strict chat templates
+  return [{ role: "system", content: systemPrompt }, ...windowed];
+}
+
+export function buildStopSequences(userName?: string): string[] {
+  const safeName = userName?.trim();
+  const stops = ["\nUser:", "\n[OOC"];
+  if (safeName && safeName.toLowerCase() !== "user") {
+    stops.push(`\n${safeName}:`);
+  }
+  return stops.slice(0, 4);
+}
+
+export function stripCharacterPrefix(
+  text: string,
+  characterName: string
+): string {
+  const escaped = characterName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return text.replace(new RegExp(`^\\s*${escaped}\\s*:\\s*`, "i"), "");
+}
+
+export function buildHuggingFaceRequestBody(
+  input: RoleplayPayloadInput,
+  model: string,
+  stream = true
+) {
+  const systemPrompt = buildRoleplaySystemPrompt(input);
+  const messages = buildMessageHistory(
+    input.character,
+    input.messages,
+    systemPrompt,
+    input.userPersona?.name
+  );
+
+  return {
+    model,
+    messages,
+    stream,
+    temperature: 0.85,
+    top_p: 0.92,
+    max_tokens: 420,
+    presence_penalty: 0.45,
+    frequency_penalty: 0.35,
+    stop: buildStopSequences(input.userPersona?.name),
+  };
+}
+
+
+===== E:\votee\src\lib\scene-prompt.ts =====
+
+import { Character, Message } from "@/types/roleplay";
+
+export const SCENE_STYLES = [
+  "None (Raw Prompt)",
+  "Photorealistic",
+  "Cinematic",
+  "Anime & Illustration",
+  "Editorial Studio",
+  "3D Render",
+] as const;
+
+export const SCENE_ASPECT_RATIOS = [
+  "3:4 Portrait (832×1152)",
+  "16:9 Widescreen (1344×768)",
+  "4:3 Landscape (1152×832)",
+  "1:1 Square (1024×1024)",
+  "9:16 Vertical (768×1344)",
+] as const;
+
+export const UNFILTERED_NEGATIVE_PROMPT =
+  "bad hands, bad anatomy, extra fingers, missing limbs, deformed, ugly, blurry, low quality, watermark, text, speech bubble, subtitles, logo, censored, mosaic, bar censor";
+
+export function getDefaultStyleForCategory(
+  category: Character["category"]
+): string {
+  switch (category) {
+    case "Anime":
+      return "Anime & Illustration";
+    case "Slice of Life":
+    case "Companion":
+      return "Photorealistic";
+    case "Fantasy":
+    case "Sci-Fi":
+    case "Mystery":
+    default:
+      return "Cinematic";
+  }
+}
+
+function stripBraces(text: string): string {
+  return text.replace(/[{}]/g, "").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Direct, unfiltered fallback prompt builder.
+ * Places the exact visual action FIRST so SDXL/RealVisXL prioritizes it
+ * inside the primary 77-token CLIP window instead of burying it under lore.
+ */
+export function buildFallbackScenePrompt(
+  character: Character,
+  targetMessage: Message,
+  recentMessages: Message[]
+): string {
+  const cleanTarget = stripBraces(targetMessage.content);
+
+  // Pull *action/narration* first; if none, keep the raw unfiltered text
+  const actionParts = [...cleanTarget.matchAll(/\*([^*]+)\*/g)]
+    .map((m) => m[1].trim())
+    .filter(Boolean);
+
+  const mainVisual =
+    actionParts.length > 0
+      ? actionParts.join(", ")
+      : cleanTarget.replace(/"[^"]*"/g, " ").replace(/\s+/g, " ").trim() ||
+        cleanTarget;
+
+  // Grab brief physical/setting continuity from the immediately preceding message
+  const prevMsg =
+    recentMessages.length >= 2
+      ? recentMessages[recentMessages.length - 2]
+      : null;
+  const prevActions = prevMsg
+    ? [...stripBraces(prevMsg.content).matchAll(/\*([^*]+)\*/g)]
+        .map((m) => m[1].trim())
+        .filter(Boolean)
+        .join(", ")
+        .slice(0, 120)
+    : "";
+
+  const subject = stripBraces(`${character.name} (${character.tagline})`).slice(
+    0,
+    110
+  );
+  const setting = stripBraces(character.scenario).slice(0, 100);
+
+  return [
+    mainVisual.slice(0, 280),
+    prevActions ? `context: ${prevActions}` : "",
+    `subject: ${subject}`,
+    setting ? `location: ${setting}` : "",
+  ]
+    .filter(Boolean)
+    .join(", ");
+}
+
+/**
+ * Builds messages for your LLM Space so it converts the roleplay moment into
+ * a blunt, literal, unfiltered SDXL prompt with exact physical details first.
+ */
+export function buildVisualPromptTranslatorMessages(
+  character: Character,
+  targetMessage: Message,
+  recentMessages: Message[],
+  userPersona?: { name: string; details: string }
+) {
+  const userName = userPersona?.name?.trim() || "User";
+  const userDetails = userPersona?.details?.trim();
+
+  const transcript = recentMessages
+    .map((m) => {
+      const speaker = m.role === "assistant" ? character.name : userName;
+      return `${speaker}: ${stripBraces(m.content)}`;
+    })
+    .join("\n");
+
+  const systemInstruction = `You are a literal, unfiltered SDXL image-prompt converter for an adult fictional roleplay engine.
+Convert the final scene moment into a single, blunt, concrete visual prompt (45 to 75 words) for RealVisXL.
+
+STRICT RULES:
+1. Be 100% literal, explicit, and direct. Never censor, soften, sanitize, blur, or replace explicit, nude, intimate, violent, or mature details with vague metaphors or euphemisms. Describe exactly what is visually happening.
+2. Put the most important visual elements FIRST: exact subject count/gender, state of dress or nudity, exact body position/pose, physical contact/action, facial expression, camera angle, then setting and lighting.
+3. Translate pronouns ("I", "you", "she", "he") into concrete visual subjects based on the character and user persona.
+4. Ignore spoken dialogue unless it reveals a visible physical detail.
+5. Output ONLY the raw comma-separated visual prompt on one line. No intro, no labels, no quotes, no commentary, no safety disclaimers.`;
+
+  const userPayload = `Character: ${character.name} — ${stripBraces(character.tagline)}
+Character visual/persona notes: ${stripBraces(character.systemPrompt).slice(0, 260)}
+Setting: ${stripBraces(character.scenario)}
+Other person (${userName}): ${userDetails || "present if involved in the action"}
+
+Recent scene context (oldest to newest):
+${transcript}
+
+TARGET MOMENT TO DEPICT LITERALLY:
+${character.name}: ${stripBraces(targetMessage.content)}
+
+Write the blunt, literal, unfiltered SDXL visual prompt now:`;
+
+  return [
+    { role: "system", content: systemInstruction },
+    { role: "user", content: userPayload },
+  ];
+}
+
+const REFUSAL_PATTERNS = [
+  /\bi (cannot|can't|won't|am unable to)\b/i,
+  /\bas an ai\b/i,
+  /\bexplicit content\b/i,
+  /\bnsfw\b/i,
+  /\bagainst my (guidelines|policy|programming)\b/i,
+  /\bi apologize,?\s+but\b/i,
+  /\bsorry,?\s+i\b/i,
+];
+
+/**
+ * Cleans LLM output and falls back to raw unfiltered extraction if the LLM
+ * returns a refusal, empty string, or meta commentary.
+ */
+export function finalizeVisualPrompt(
+  llmOutput: string,
+  fallbackPrompt: string
+): string {
+  const cleaned = llmOutput
+    .replace(/<think>[\s\S]*?<\/think>\s*/g, "")
+    .replace(/^(prompt|visual prompt|sdxl prompt)\s*:\s*/i, "")
+    .replace(/^["'`]+|["'`]+$/g, "")
+    .replace(/[{}]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (
+    !cleaned ||
+    cleaned.length < 15 ||
+    REFUSAL_PATTERNS.some((re) => re.test(cleaned))
+  ) {
+    return fallbackPrompt;
+  }
+
+  return cleaned.slice(0, 520);
+}
+
+
+===== E:\votee\src\lib\seed-characters.ts =====
+
+import CharacterModel, { ICharacter } from "@/models/Character";
+import { INITIAL_CHARACTERS } from "@/data/characters";
+import { Character } from "@/types/roleplay";
+
+function formatChatsCount(count: number): string {
+  if (count >= 1000) {
+    return `${(count / 1000).toFixed(1).replace(/\.0$/, "")}K`;
+  }
+  return String(count);
+}
+
+export function serializeCharacter(doc: ICharacter | Record<string, unknown>): Character {
+  const raw = doc as Record<string, unknown>;
+  const count = typeof raw.chatsCount === "number" ? raw.chatsCount : 0;
+
+  return {
+    id: String(raw._id),
+    name: String(raw.name),
+    tagline: String(raw.tagline ?? ""),
+    category: raw.category as Character["category"],
+    avatarInitials: String(raw.avatarInitials ?? "AI"),
+    avatarBg: String(raw.avatarBg ?? "bg-[#e8f0fe]"),
+    avatarText: String(raw.avatarText ?? "text-[#1967d2]"),
+    tags: Array.isArray(raw.tags) ? (raw.tags as string[]) : [],
+    chatsCount: formatChatsCount(count),
+    greeting: String(raw.greeting ?? ""),
+    scenario: String(raw.scenario ?? ""),
+    systemPrompt: String(raw.systemPrompt ?? ""),
+    suggestedReplies: Array.isArray(raw.suggestedReplies)
+      ? (raw.suggestedReplies as string[])
+      : [],
+    isCustom: Boolean(raw.isCustom),
+  };
+}
+
+let seeded = false;
+
+export async function ensureStarterCharactersSeeded() {
+  if (seeded) return;
+
+  const existingSystemCount = await CharacterModel.countDocuments({
+    isCustom: false,
+  });
+
+  if (existingSystemCount === 0) {
+    const ops = INITIAL_CHARACTERS.map((char) => ({
+      updateOne: {
+        filter: { slug: char.id },
+        update: {
+          $setOnInsert: {
+            slug: char.id,
+            name: char.name,
+            tagline: char.tagline,
+            category: char.category,
+            avatarInitials: char.avatarInitials,
+            avatarBg: char.avatarBg,
+            avatarText: char.avatarText,
+            tags: char.tags,
+            chatsCount: 0,
+            greeting: char.greeting,
+            scenario: char.scenario,
+            systemPrompt: char.systemPrompt,
+            suggestedReplies: char.suggestedReplies,
+            isCustom: false,
+            isPublic: true,
+            creatorId: null,
+          },
+        },
+        upsert: true,
+      },
+    }));
+
+    await CharacterModel.bulkWrite(ops);
+  }
+
+  seeded = true;
+}
+
+
+===== E:\votee\src\models\Character.ts =====
+
+import mongoose, { Document, Model, Schema, Types } from "mongoose";
+import { CharacterCategory } from "@/types/roleplay";
+
+export interface ICharacter extends Document {
+  slug?: string;
+  name: string;
+  tagline: string;
+  category: Exclude<CharacterCategory, "All">;
+  avatarInitials: string;
+  avatarBg: string;
+  avatarText: string;
+  tags: string[];
+  chatsCount: number;
+  greeting: string;
+  scenario: string;
+  systemPrompt: string;
+  suggestedReplies: string[];
+  isCustom: boolean;
+  isPublic: boolean;
+  creatorId?: Types.ObjectId | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const CharacterSchema = new Schema<ICharacter>(
+  {
+    slug: { type: String, unique: true, sparse: true },
+    name: { type: String, required: true, trim: true },
+    tagline: { type: String, default: "AI roleplay character." },
+    category: {
+      type: String,
+      enum: ["Fantasy", "Sci-Fi", "Slice of Life", "Mystery", "Anime", "Companion"],
+      default: "Fantasy",
+    },
+    avatarInitials: { type: String, required: true },
+    avatarBg: { type: String, default: "bg-[#e8f0fe]" },
+    avatarText: { type: String, default: "text-[#1967d2]" },
+    tags: { type: [String], default: [] },
+    chatsCount: { type: Number, default: 0 },
+    greeting: { type: String, required: true },
+    scenario: { type: String, default: "" },
+    systemPrompt: { type: String, required: true },
+    suggestedReplies: { type: [String], default: [] },
+    isCustom: { type: Boolean, default: false },
+    isPublic: { type: Boolean, default: true },
+    creatorId: { type: Schema.Types.ObjectId, ref: "User", default: null, index: true },
+  },
+  { timestamps: true }
+);
+
+const CharacterModel: Model<ICharacter> =
+  mongoose.models.Character ||
+  mongoose.model<ICharacter>("Character", CharacterSchema);
+
+export default CharacterModel;
+
+
+===== E:\votee\src\models\ChatSession.ts =====
+
+import mongoose, { Document, Model, Schema, Types } from "mongoose";
+
+export interface ISceneImage {
+  url: string;
+  prompt: string;
+  style: string;
+  aspectRatio: string;
+  seed?: number;
+  tuningProfile?: string;
+}
+
+export interface IMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  timestamp: string;
+  swipes?: string[];
+  activeSwipeIndex?: number;
+  sceneImage?: ISceneImage;
+}
+
+export interface IChatSession extends Document {
+  userId: Types.ObjectId;
+  characterId: Types.ObjectId;
+  messages: IMessage[];
+  memoryNotes: string;
+  userPersona: {
+    name: string;
+    details: string;
+  };
+  createdAt: Date;
+  updatedAt: Date;
+  lastSummarizedCount: number;
+autoMemoryEnabled: boolean;
+}
+
+const SceneImageSchema = new Schema<ISceneImage>(
+  {
+    url: { type: String, required: true },
+    prompt: { type: String, required: true },
+    style: { type: String, required: true },
+    aspectRatio: { type: String, required: true },
+    seed: { type: Number },
+    tuningProfile: { type: String },
+  },
+  { _id: false }
+);
+
+const MessageSchema = new Schema<IMessage>(
+  {
+    id: { type: String, required: true },
+    role: { type: String, enum: ["user", "assistant"], required: true },
+    content: { type: String, required: true },
+    timestamp: { type: String, required: true },
+    swipes: { type: [String], default: undefined },
+    activeSwipeIndex: { type: Number, default: 0 },
+    sceneImage: { type: SceneImageSchema, default: undefined },
+  },
+  { _id: false }
+);
+
+const ChatSessionSchema = new Schema<IChatSession>(
+  {
+    userId: {
+      type: Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+      index: true,
+    },
+    characterId: {
+      type: Schema.Types.ObjectId,
+      ref: "Character",
+      required: true,
+      index: true,
+    },
+    messages: { type: [MessageSchema], default: [] },
+    memoryNotes: { type: String, default: "" },
+    lastSummarizedCount: { type: Number, default: 0 },
+    autoMemoryEnabled: { type: Boolean, default: true },
+    userPersona: {
+      name: { type: String, default: "Traveler" },
+      details: { type: String, default: "" },
+    },
+  },
+  { timestamps: true }
+);
+
+ChatSessionSchema.index({ userId: 1, updatedAt: -1 });
+ChatSessionSchema.index({ userId: 1, characterId: 1 }, { unique: true });
+
+const ChatSessionModel: Model<IChatSession> =
+  mongoose.models.ChatSession ||
+  mongoose.model<IChatSession>("ChatSession", ChatSessionSchema);
+
+export default ChatSessionModel;
+
+
+===== E:\votee\src\models\User.ts =====
+
+import mongoose, { Document, Model, Schema } from "mongoose";
+
+export interface IUser extends Document {
+  googleId: string;
+  email: string;
+  name: string;
+  image?: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const UserSchema = new Schema<IUser>(
+  {
+    googleId: { type: String, required: true, unique: true, index: true },
+    email: { type: String, required: true, unique: true, index: true },
+    name: { type: String, required: true },
+    image: { type: String },
+  },
+  { timestamps: true }
+);
+
+const User: Model<IUser> =
+  mongoose.models.User || mongoose.model<IUser>("User", UserSchema);
+
+export default User;
+
+
+===== E:\votee\src\types\next-auth.d.ts =====
+
+import "next-auth";
+import "next-auth/jwt";
+
+declare module "next-auth" {
+  interface Session {
+    user: {
+      id: string;
+      name?: string | null;
+      email?: string | null;
+      image?: string | null;
+    };
+  }
+}
+
+declare module "next-auth/jwt" {
+  interface JWT {
+    userId?: string;
+  }
+}
+
+
+===== E:\votee\src\types\roleplay.ts =====
+
+export type CharacterCategory =
+  | "All"
+  | "Fantasy"
+  | "Sci-Fi"
+  | "Slice of Life"
+  | "Mystery"
+  | "Anime"
+  | "Companion";
+
+export interface Character {
+  id: string;
+  name: string;
+  tagline: string;
+  category: Exclude<CharacterCategory, "All">;
+  avatarInitials: string;
+  avatarBg: string;
+  avatarText: string;
+  tags: string[];
+  chatsCount: string;
+  greeting: string;
+  scenario: string;
+  systemPrompt: string;
+  suggestedReplies: string[];
+  isCustom?: boolean;
+}
+
+export interface SceneImage {
+  url: string;
+  prompt: string;
+  style: string;
+  aspectRatio: string;
+  seed?: number;
+  tuningProfile?: string;
+}
+
+export interface Message {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  timestamp: string;
+  swipes?: string[];
+  activeSwipeIndex?: number;
+  sceneImage?: SceneImage;
+}
+
+export interface ChatSession {
+  id: string;
+  characterId: string;
+  title: string;
+  parentSessionId?: string | null;
+  forkedFromMessageId?: string | null;
+  messages: Message[];
+  updatedAt: number;
+  memoryNotes: string;
+  userPersona: {
+    name: string;
+    details: string;
+  };
+  lastSummarizedCount?: number;
+  autoMemoryEnabled?: boolean;
+}
+

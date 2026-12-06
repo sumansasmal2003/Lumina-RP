@@ -1,241 +1,172 @@
-import { NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
-import mongoose from "mongoose";
-import { Client } from "@gradio/client";
-import { authOptions } from "@/lib/auth";
+import { NextRequest, NextResponse } from "next/server";
 import { connectDB } from "@/lib/mongodb";
-import CharacterModel from "@/models/Character";
-import ChatSessionModel from "@/models/ChatSession";
-import { serializeCharacter } from "@/lib/seed-characters";
-import {
-  buildMessageHistory,
-  buildRoleplaySystemPrompt,
-} from "@/lib/roleplay-engine";
+import { getCurrentUser } from "@/lib/auth";
+import { ChatMessageModel, ChatRoomModel } from "@/models/Chat";
 
-export const runtime = "nodejs";
-export const dynamic = "force-dynamic";
-
-function formatNow() {
-  return new Date().toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-
-export async function POST(req: Request) {
+export async function GET() {
   try {
-    const session = await getServerSession(authOptions);
-    if (!session?.user?.id) {
-      return NextResponse.json(
-        { error: "Please sign in with Google to chat." },
-        { status: 401 }
-      );
-    }
-
-    const {
-      sessionId,
-      message,
-      userMessageId,
-      assistantMessageId,
-      regenerate = false,
-      continueTurn = false,
-    } = await req.json();
-
-    if (!sessionId || !mongoose.Types.ObjectId.isValid(sessionId)) {
-      return NextResponse.json(
-        { error: "Valid sessionId is required." },
-        { status: 400 }
-      );
-    }
-
-    const spaceId = process.env.HF_SPACE_ID?.trim();
-    const hfToken = process.env.HF_TOKEN?.trim();
-
-    if (!spaceId) {
-      return NextResponse.json(
-        { error: "HF_SPACE_ID is not set in .env.local." },
-        { status: 500 }
-      );
-    }
+    const user = await getCurrentUser();
+    if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
     await connectDB();
+    const email = user.email.toLowerCase();
 
-    const chatDoc = await ChatSessionModel.findOne({
-      _id: sessionId,
-      userId: session.user.id,
-    });
+    const rawRooms = await ChatRoomModel.find({
+      $or: [{ "members.userId": user.id }, { "members.email": email }],
+    })
+      .sort({ lastMessageAt: -1 })
+      .lean();
 
-    if (!chatDoc) {
-      return NextResponse.json(
-        { error: "Chat session not found." },
-        { status: 404 }
-      );
-    }
+    const roomsWithUnread = await Promise.all(
+      rawRooms.map(async (room) => {
+        const lastReadIso =
+          (room.lastReadBy as Record<string, string> | undefined)?.[user.id] ||
+          (room.lastReadBy as Record<string, string> | undefined)?.[email];
 
-    const charDoc = await CharacterModel.findById(chatDoc.characterId).lean();
-    if (!charDoc) {
-      return NextResponse.json(
-        { error: "Character not found." },
-        { status: 404 }
-      );
-    }
+        const unreadFilter: Record<string, unknown> = {
+          roomId: String(room._id),
+          parentId: null,
+          senderId: { $ne: user.id },
+        };
+        if (lastReadIso) {
+          unreadFilter.createdAt = { $gt: new Date(lastReadIso) };
+        }
 
-    let promptMessages = chatDoc.messages;
+        const unreadCount = await ChatMessageModel.countDocuments(unreadFilter);
+        return { ...room, unreadCount };
+      })
+    );
 
-    if (regenerate) {
-      if (
-        chatDoc.messages.length > 1 &&
-        chatDoc.messages[chatDoc.messages.length - 1].role === "assistant"
-      ) {
-        promptMessages = chatDoc.messages.slice(0, -1);
+    return NextResponse.json({ rooms: roomsWithUnread });
+  } catch (err) {
+    console.error("[GET /api/chat]", err);
+    return NextResponse.json({ error: "Failed to load chat rooms" }, { status: 500 });
+  }
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const user = await getCurrentUser();
+    if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+
+    await connectDB();
+    const body = await req.json().catch(() => ({}));
+    const myEmail = user.email.toLowerCase();
+    const nowIso = new Date().toISOString();
+
+    // 1. Direct Message (idempotent — returns existing DM if already started)
+    if (body.type === "dm") {
+      const targetEmail = String(body.email || "").trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
+        return NextResponse.json({ error: "Valid email is required" }, { status: 400 });
       }
-    } else if (continueTurn) {
-      // Keep full history as-is; buildMessageHistory will inject the cut-off/continue directive
-      promptMessages = chatDoc.messages;
-    } else {
-      const userContent = String(message ?? "").trim();
-      if (!userContent) {
+      if (targetEmail === myEmail) {
         return NextResponse.json(
-          { error: "Message content cannot be empty." },
+          { error: "Enter another person's email to start a DM" },
           { status: 400 }
         );
       }
 
-      chatDoc.messages.push({
-        id: String(userMessageId || `msg-${Date.now()}`),
-        role: "user",
-        content: userContent,
-        timestamp: formatNow(),
+      const dmKey = [myEmail, targetEmail].sort().join("::");
+      const existing = await ChatRoomModel.findOne({ type: "dm", dmKey }).lean();
+      if (existing) {
+        return NextResponse.json({ room: { ...existing, unreadCount: 0 } });
+      }
+
+      const targetName =
+        String(body.name || "").trim() || targetEmail.split("@")[0];
+
+      const created = await ChatRoomModel.create({
+        type: "dm",
+        dmKey,
+        name: targetName,
+        description: "",
+        avatarColor: "#2563EB",
+        createdBy: user.id,
+        members: [
+          {
+            userId: user.id,
+            name: user.name,
+            email: myEmail,
+            role: "admin",
+            joinedAt: nowIso,
+          },
+          {
+            userId: "",
+            name: targetName,
+            email: targetEmail,
+            role: "member",
+            joinedAt: nowIso,
+          },
+        ],
+        lastReadBy: { [user.id]: nowIso },
+        lastMessageText: "Direct message started",
+        lastMessageSender: "System",
+        lastMessageAt: new Date(),
       });
-      await chatDoc.save();
-      promptMessages = chatDoc.messages;
+
+      return NextResponse.json(
+        { room: { ...created.toObject(), unreadCount: 0 } },
+        { status: 201 }
+      );
     }
 
-    const character = serializeCharacter(
-      charDoc as unknown as Record<string, unknown>
+    // 2. Team Space
+    const name = String(body.name || "").trim();
+    if (!name) {
+      return NextResponse.json({ error: "Space name is required" }, { status: 400 });
+    }
+
+    const inviteEmails: string[] = Array.isArray(body.memberEmails)
+      ? Array.from(
+          new Set(
+            body.memberEmails
+              .map((e: string) => String(e).trim().toLowerCase())
+              .filter(
+                (e: string) =>
+                  e !== myEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)
+              )
+          )
+        )
+      : [];
+
+    const members = [
+      {
+        userId: user.id,
+        name: user.name,
+        email: myEmail,
+        role: "admin" as const,
+        joinedAt: nowIso,
+      },
+      ...inviteEmails.map((em) => ({
+        userId: "",
+        name: em.split("@")[0],
+        email: em,
+        role: "member" as const,
+        joinedAt: nowIso,
+      })),
+    ];
+
+    const created = await ChatRoomModel.create({
+      type: "space",
+      dmKey: null,
+      name,
+      description: String(body.description || "").trim(),
+      avatarColor: String(body.avatarColor || "#2563EB"),
+      createdBy: user.id,
+      members,
+      lastReadBy: { [user.id]: nowIso },
+      lastMessageText: `${user.name} created this space`,
+      lastMessageSender: "System",
+      lastMessageAt: new Date(),
+    });
+
+    return NextResponse.json(
+      { room: { ...created.toObject(), unreadCount: 0 } },
+      { status: 201 }
     );
-
-    const userName = chatDoc.userPersona?.name?.trim() || "Traveler";
-
-    const systemPrompt = buildRoleplaySystemPrompt({
-      character,
-      memoryNotes: chatDoc.memoryNotes,
-      userPersona: chatDoc.userPersona,
-    });
-
-    const formattedMessages = buildMessageHistory(
-      character,
-      promptMessages,
-      systemPrompt,
-      userName
-    );
-
-    const client = await Client.connect(spaceId, {
-      ...(hfToken ? { token: hfToken as `hf_${string}` } : {}),
-      events: ["data", "status"],
-    });
-
-    const job = client.submit("/roleplay_stream", {
-      messages_json: JSON.stringify(formattedMessages),
-      character_name: character.name,
-      user_name: userName,
-      temperature: 0.85,
-      top_p: 0.92,
-      max_new_tokens: 380,
-    });
-
-    const encoder = new TextEncoder();
-
-    const stream = new ReadableStream({
-      async start(controller) {
-        let fullReply = "";
-        let emittedLength = 0;
-
-        try {
-          for await (const event of job) {
-            if (event.type === "data") {
-              const latest = String((event.data as unknown[])?.[0] ?? "");
-              if (latest.length > emittedLength) {
-                const delta = latest.slice(emittedLength);
-                emittedLength = latest.length;
-                fullReply = latest;
-                controller.enqueue(encoder.encode(delta));
-              }
-            } else if (event.type === "status" && event.stage === "error") {
-              const errMsg =
-                event.message ||
-                "ZeroGPU Space returned an error (check quota or Space logs).";
-              if (emittedLength === 0) {
-                controller.enqueue(encoder.encode(`*System Notice:* ${errMsg}`));
-              }
-              break;
-            }
-          }
-
-          const finalContent = fullReply.trim();
-          if (finalContent) {
-            const freshDoc = await ChatSessionModel.findOne({
-              _id: chatDoc._id,
-              userId: session.user.id,
-            });
-
-            if (freshDoc) {
-              if (
-                regenerate &&
-                freshDoc.messages.length > 0 &&
-                freshDoc.messages[freshDoc.messages.length - 1].role ===
-                  "assistant"
-              ) {
-                const lastMsg = freshDoc.messages[freshDoc.messages.length - 1];
-                const existingSwipes =
-                  lastMsg.swipes && lastMsg.swipes.length > 0
-                    ? [...lastMsg.swipes]
-                    : [lastMsg.content];
-                existingSwipes.push(finalContent);
-                lastMsg.swipes = existingSwipes;
-                lastMsg.activeSwipeIndex = existingSwipes.length - 1;
-                lastMsg.content = finalContent;
-                lastMsg.timestamp = formatNow();
-                freshDoc.markModified("messages");
-              } else {
-                freshDoc.messages.push({
-                  id: String(assistantMessageId || `msg-${Date.now() + 1}`),
-                  role: "assistant",
-                  content: finalContent,
-                  timestamp: formatNow(),
-                  swipes: [finalContent],
-                  activeSwipeIndex: 0,
-                });
-              }
-
-              await freshDoc.save();
-            }
-          }
-        } catch (err) {
-          const msg =
-            err instanceof Error ? err.message : "Stream interrupted.";
-          if (emittedLength === 0) {
-            controller.enqueue(encoder.encode(`*System Notice:* ${msg}`));
-          }
-        } finally {
-          controller.close();
-        }
-      },
-      cancel() {
-        job.cancel();
-      },
-    });
-
-    return new Response(stream, {
-      headers: {
-        "Content-Type": "text/plain; charset=utf-8",
-        "Cache-Control": "no-cache, no-transform",
-      },
-    });
-  } catch (error) {
-    console.error("[POST /api/chat]", error);
-    const message =
-      error instanceof Error ? error.message : "Failed to generate reply.";
-    return NextResponse.json({ error: message }, { status: 500 });
+  } catch (err) {
+    console.error("[POST /api/chat]", err);
+    return NextResponse.json({ error: "Failed to create conversation" }, { status: 500 });
   }
 }

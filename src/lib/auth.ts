@@ -1,58 +1,90 @@
-import { NextAuthOptions } from "next-auth";
-import GoogleProvider from "next-auth/providers/google";
+import bcrypt from "bcryptjs";
+import { cookies } from "next/headers";
+import { NextResponse } from "next/server";
 import { connectDB } from "@/lib/mongodb";
-import User from "@/models/User";
+import { UserModel } from "@/models/User";
+import {
+  SESSION_COOKIE_NAME,
+  SessionPayload,
+  signSessionToken,
+  verifySessionToken,
+} from "@/lib/jwt";
 
-export const authOptions: NextAuthOptions = {
-  providers: [
-    GoogleProvider({
-      clientId: process.env.GOOGLE_CLIENT_ID!,
-      clientSecret: process.env.GOOGLE_CLIENT_SECRET!,
-    }),
-  ],
-  session: {
-    strategy: "jwt",
-  },
-  callbacks: {
-    async signIn({ user, account }) {
-      if (account?.provider !== "google" || !user.email) return false;
+export const AVATAR_COLORS = [
+  "#2563EB",
+  "#059669",
+  "#7C3AED",
+  "#D97706",
+  "#0284C7",
+  "#DB2777",
+  "#0F172A",
+];
 
-      await connectDB();
-      await User.findOneAndUpdate(
-        { email: user.email },
-        {
-          $set: {
-            googleId: account.providerAccountId,
-            name: user.name || "Traveler",
-            image: user.image || "",
-          },
-        },
-        { upsert: true, new: true }
-      );
+export function generateSixDigitCode(): string {
+  return String(Math.floor(100000 + Math.random() * 900000));
+}
 
-      return true;
-    },
+export async function hashPassword(plain: string): Promise<string> {
+  return bcrypt.hash(plain, 12);
+}
 
-    async jwt({ token, user }) {
-      if (user?.email || !token.userId) {
-        const email = user?.email || token.email;
-        if (email) {
-          await connectDB();
-          const dbUser = await User.findOne({ email }).select("_id").lean();
-          if (dbUser) {
-            token.userId = String(dbUser._id);
-          }
-        }
-      }
-      return token;
-    },
+export async function verifyPassword(plain: string, hash: string): Promise<boolean> {
+  return bcrypt.compare(plain, hash);
+}
 
-    async session({ session, token }) {
-      if (session.user && token.userId) {
-        session.user.id = token.userId;
-      }
-      return session;
-    },
-  },
-  secret: process.env.NEXTAUTH_SECRET,
-};
+export async function attachSessionCookie(
+  res: NextResponse,
+  payload: SessionPayload
+): Promise<NextResponse> {
+  const token = await signSessionToken(payload);
+  res.cookies.set(SESSION_COOKIE_NAME, token, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: process.env.NODE_ENV === "production",
+    path: "/",
+    maxAge: 60 * 60 * 24 * 7, // 7 days
+  });
+  return res;
+}
+
+export function clearSessionCookie(res: NextResponse): NextResponse {
+  res.cookies.set(SESSION_COOKIE_NAME, "", {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: process.env.NODE_ENV === "production",
+    path: "/",
+    maxAge: 0,
+  });
+  return res;
+}
+
+export interface AuthUser {
+  id: string;
+  name: string;
+  email: string;
+  avatarColor: string;
+  emailVerified: boolean;
+}
+
+export async function getCurrentUser(): Promise<AuthUser | null> {
+  const cookieStore = await cookies();
+  const token = cookieStore.get(SESSION_COOKIE_NAME)?.value;
+  if (!token) return null;
+
+  const session = await verifySessionToken(token);
+  if (!session) return null;
+
+  await connectDB();
+  const user = await UserModel.findById(session.userId)
+    .select("name email avatarColor emailVerified")
+    .lean();
+
+  if (!user) return null;
+  return {
+    id: String(user._id),
+    name: user.name,
+    email: user.email,
+    avatarColor: user.avatarColor || "#2563EB",
+    emailVerified: Boolean(user.emailVerified),
+  };
+}

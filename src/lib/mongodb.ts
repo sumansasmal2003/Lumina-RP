@@ -1,11 +1,9 @@
-import mongoose from "mongoose";
-import dns from "node:dns";
-dns.setServers(["1.1.1.1", "8.8.8.8"]);
+  import mongoose from "mongoose";
 
 const MONGODB_URI = process.env.MONGODB_URI;
 
 if (!MONGODB_URI) {
-  throw new Error("Please define MONGODB_URI in your .env.local file.");
+  throw new Error("Please define the MONGODB_URI environment variable inside .env.local");
 }
 
 interface MongooseCache {
@@ -14,18 +12,11 @@ interface MongooseCache {
 }
 
 declare global {
-  // eslint-disable-next-line no-var
-  var _mongooseCache: MongooseCache | undefined;
+  var mongooseCache: MongooseCache | undefined;
 }
 
-const cached: MongooseCache = global._mongooseCache ?? {
-  conn: null,
-  promise: null,
-};
-
-if (!global._mongooseCache) {
-  global._mongooseCache = cached;
-}
+const cached: MongooseCache = global.mongooseCache ?? { conn: null, promise: null };
+global.mongooseCache = cached;
 
 export async function connectDB() {
   if (cached.conn) return cached.conn;

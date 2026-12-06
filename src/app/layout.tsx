@@ -1,10 +1,16 @@
 import type { Metadata } from "next";
-import Providers from "@/components/Providers";
+import { Plus_Jakarta_Sans } from "next/font/google";
 import "./globals.css";
 
+const plusJakartaSans = Plus_Jakarta_Sans({
+  subsets: ["latin"],
+  weight: ["400", "500", "600", "700"],
+  variable: "--font-jakarta",
+});
+
 export const metadata: Metadata = {
-  title: "Lumina RP — Clean AI Character Roleplay",
-  description: "Minimalist AI character roleplay workspace powered by Hugging Face.",
+  title: "Worksuite — Minimal Workspace",
+  description: "Docs, Sheets, Calendar, and Tasks in a clean light-theme workspace.",
 };
 
 export default function RootLayout({
@@ -13,21 +19,9 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en">
-      <head>
-        <link rel="preconnect" href="https://fonts.googleapis.com" />
-        <link
-          rel="preconnect"
-          href="https://fonts.gstatic.com"
-          crossOrigin="anonymous"
-        />
-        <link
-          href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
-          rel="stylesheet"
-        />
-      </head>
-      <body className="font-sans bg-white text-[#1f1f1f] antialiased selection:bg-[#d3e3fd] selection:text-[#041e49]">
-        <Providers>{children}</Providers>
+    <html lang="en" className={plusJakartaSans.variable}>
+      <body className="font-[family-name:var(--font-jakarta)] bg-[#F8FAFC] text-slate-900 antialiased selection:bg-blue-100 selection:text-blue-900">
+        {children}
       </body>
     </html>
   );
